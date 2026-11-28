@@ -81,7 +81,8 @@ impl Store {
         }
     }
 
-    /// Get all keys matching a glob pattern. Supports * and ? wildcards.
+    /// Get all non-expired keys matching a glob pattern (`*`, `?`, `[...]`, `[^...]`, `[a-z]`, `\`).
+    /// Lazily removes any expired keys encountered during the scan.
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
         let read_guard = self.data.read().await;
         let mut matching_keys = Vec::new();
