@@ -1,4 +1,4 @@
-/// Simple glob pattern matching supporting * (any sequence) and ? (single char)
+/// Simple glob pattern matching supporting * (any sequence), ? (single char) and \ (backslash escape)
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
@@ -25,6 +25,18 @@ fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -
             // Match exactly one character
             if ti < text.len() {
                 glob_match_recursive(pattern, text, pi + 1, ti + 1)
+            } else {
+                false
+            }
+        }
+        '\\' => {
+            // Match an escaped character
+            let (expected, next_pi) = match pattern.get(pi + 1) {
+                Some(&escaped) => (escaped, pi + 2),
+                None => ('\\', pi + 1),
+            };
+            if ti < text.len() && text[ti] == expected {
+                glob_match_recursive(pattern, text, next_pi, ti + 1)
             } else {
                 false
             }
@@ -66,6 +78,21 @@ mod tests {
         assert!(glob_match("f??", "foo"));
         assert!(!glob_match("f?", "foo"));
         assert!(glob_match("???", "abc"));
+    }
+
+    #[test]
+    fn test_glob_match_backslash() {
+        assert!(glob_match(r"a\\b", r"a\b"));
+        assert!(glob_match(r"a\b", "ab"));
+        assert!(glob_match(r"a\", r"a\"));
+        assert!(glob_match(r"a\*b", "a*b"));
+        assert!(glob_match(r"a\?b", "a?b"));
+
+        assert!(!glob_match(r"a\", "a"));
+        assert!(!glob_match(r"a\", r"a\xyz"));
+        assert!(!glob_match(r"a\", "ax"));
+        assert!(!glob_match(r"a\*b", "axb"));
+        assert!(!glob_match(r"a\*b", "a*xxxxb"));
     }
 
     #[test]
