@@ -419,6 +419,69 @@ fn test_redis_cli_keys_single_char() {
 }
 
 #[test]
+fn test_redis_cli_keys_full_glob() {
+    if skip_if_unavailable() {
+        return;
+    }
+
+    let test_keys = [
+        "globtest:hallo",
+        "globtest:hello",
+        "globtest:hillo",
+        "globtest:item1",
+        "globtest:item9",
+        "globtest:lit*key",
+        "globtest:litXkey",
+    ];
+    let mut del_args = vec!["DEL"];
+    del_args.extend_from_slice(&test_keys);
+    let _ = run_redis_cli(&del_args);
+
+    run_redis_cli(&[
+        "MSET",
+        "globtest:hallo",
+        "1",
+        "globtest:hello",
+        "2",
+        "globtest:hillo",
+        "3",
+        "globtest:item1",
+        "4",
+        "globtest:item9",
+        "5",
+        "globtest:lit*key",
+        "6",
+        "globtest:litXkey",
+        "7",
+    ])
+    .unwrap();
+
+    // Character group [ae]
+    let out = run_redis_cli(&["KEYS", "globtest:h[ae]llo"]).unwrap();
+    assert!(out.contains("globtest:hallo"));
+    assert!(out.contains("globtest:hello"));
+    assert!(!out.contains("globtest:hillo"));
+
+    // Negated group [^e]
+    let out = run_redis_cli(&["KEYS", "globtest:h[^e]llo"]).unwrap();
+    assert!(out.contains("globtest:hallo"));
+    assert!(out.contains("globtest:hillo"));
+    assert!(!out.contains("globtest:hello"));
+
+    // Character range [0-5]
+    let out = run_redis_cli(&["KEYS", "globtest:item[0-5]"]).unwrap();
+    assert!(out.contains("globtest:item1"));
+    assert!(!out.contains("globtest:item9"));
+
+    // Escaped wildcard \*
+    let out = run_redis_cli(&["KEYS", r"globtest:lit\*key"]).unwrap();
+    assert!(out.contains("globtest:lit*key"));
+    assert!(!out.contains("globtest:litXkey"));
+
+    let _ = run_redis_cli(&del_args);
+}
+
+#[test]
 fn test_redis_cli_active_expiration_basic() {
     if skip_if_unavailable() {
         return;
