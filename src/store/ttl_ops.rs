@@ -81,7 +81,8 @@ impl Store {
         }
     }
 
-    /// Get all keys matching a glob pattern. Supports * and ? wildcards.
+    /// Get all non-expired keys matching a glob pattern (`*`, `?`, `[...]`, `[^...]`, `[a-z]`, `\`).
+    /// Lazily removes any expired keys encountered during the scan.
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
         let read_guard = self.data.read().await;
         let mut matching_keys = Vec::new();
@@ -169,7 +170,7 @@ mod tests {
         store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
 
         let ttl = store.ttl("key").await;
-        assert!(ttl >= 9 && ttl <= 10);
+        assert!((9..=10).contains(&ttl));
     }
 
     #[tokio::test]
@@ -264,5 +265,30 @@ mod tests {
 
         let keys = store.keys("*").await;
         assert_eq!(keys, vec!["good"]);
+    }
+
+    #[tokio::test]
+    async fn test_keys_full_glob_patterns() {
+        let store = Store::new();
+        for key in [
+            "hallo", "hello", "hillo", "item1", "item9", "lit*key", "litXkey",
+        ] {
+            store.set(key.to_string(), b"v".to_vec()).await;
+        }
+
+        let mut group_keys = store.keys("h[ae]llo").await;
+        group_keys.sort();
+        assert_eq!(group_keys, vec!["hallo", "hello"]);
+
+        let mut negated_keys = store.keys("h[^e]llo").await;
+        negated_keys.sort();
+        assert_eq!(negated_keys, vec!["hallo", "hillo"]);
+
+        let mut range_keys = store.keys("item[0-5]").await;
+        range_keys.sort();
+        assert_eq!(range_keys, vec!["item1"]);
+
+        let escaped_keys = store.keys(r"lit\*key").await;
+        assert_eq!(escaped_keys, vec!["lit*key"]);
     }
 }
