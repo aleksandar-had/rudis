@@ -33,7 +33,7 @@ A from-scratch implementation of Redis in Rust, built for learning and tinkering
 | `EXPIRE key seconds` | Set key expiration (negative deletes) |
 | `TTL key` | Get time-to-live (-2 no key, -1 no expiry) |
 | `PERSIST key` | Remove expiration from key |
-| `KEYS pattern` | Find keys matching glob pattern (* ?) |
+| `KEYS pattern` | Find keys matching glob pattern (`*`, `?`, `[abc]`, `[^abc]`, `[a-z]`, `\`) |
 | **Lists** | |
 | `LPUSH key elem [elem ...]` | Push elements to list head |
 | `RPUSH key elem [elem ...]` | Push elements to list tail |
@@ -106,6 +106,8 @@ redis-cli TTL mykey
 # Find keys by pattern
 redis-cli KEYS "user:*"
 redis-cli KEYS "key?"
+redis-cli KEYS "h[ae]llo"
+redis-cli KEYS "user:[0-9]*"
 
 # Lists
 redis-cli LPUSH mylist "c" "b" "a"
@@ -171,6 +173,7 @@ src/
 └── store/           # Thread-safe data store
     ├── mod.rs       # Store struct, active expiration
     ├── value.rs     # DataType enum, StoredValue
+    ├── glob.rs      # Glob pattern matching (*, ?, [...], [^...], [a-z], \)
     ├── string_ops.rs, ttl_ops.rs, list_ops.rs, set_ops.rs, hash_ops.rs
 ```
 
@@ -195,7 +198,7 @@ src/
 - [x] Phase 1: TCP Server & RESP Parser
 - [x] Phase 2: Core Commands (GET, SET, DEL, INCR, etc.)
 - [x] Phase 3: TTL Commands (EXPIRE, TTL, PERSIST, KEYS) & Active Expiration
-  - KEYS supports basic glob (* and ?) - full glob ([abc], [^abc], [a-z]) planned for later
+- [x] Phase 3.5: Full Glob Support for KEYS (`[abc]`, `[^abc]`, `[a-z]`, `\`, backtracking guard)
 - [x] Phase 4: Data Structures (Lists, Sets, Hashes)
 - [ ] Phase 4.5: Sorted Sets (ZADD, ZRANGE, ZRANK, ZSCORE, ZCARD)
 - [ ] Phase 5: Persistence (RDB, AOF)

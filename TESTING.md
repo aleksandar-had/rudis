@@ -138,7 +138,7 @@ This script:
 - EXPIRE command (set, negative/zero deletes key)
 - TTL command (with expiry, no expiry, nonexistent key)
 - PERSIST command (remove expiry, no expiry to remove)
-- KEYS command (glob patterns: *, ?)
+- KEYS command (glob patterns: `*`, `?`, `[abc]`, `[^abc]`, `[a-z]`, `\` escapes, backtracking/depth limits)
 - Active expiration (background task deletes expired keys)
 - Expired key exclusion from KEYS results
 
