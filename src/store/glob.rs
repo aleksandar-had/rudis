@@ -1,4 +1,12 @@
-use std::cmp::{max, min};
+use std::{
+    cmp::{max, min},
+    collections::HashSet,
+};
+
+// Matches Redis's 1000 nesting limit and stays well within 2 MiB debug/Tokio thread stacks.
+// TODO: Rework `glob_match_recursive` to step over non-`*` tokens iteratively in a loop
+// (like Redis's `stringmatchlen`) so only `*` branches consume stack frames.
+const MAX_RECURSION_DEPTH: usize = 1000;
 
 /// Match `text` against a Redis-style glob `pattern`.
 ///
@@ -11,20 +19,51 @@ use std::cmp::{max, min};
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
-    glob_match_recursive(&pattern, &text, 0, 0)
+    let mut failed_match: HashSet<(usize, usize)> = HashSet::new();
+    glob_match_recursive(&pattern, &text, 0, 0, 0, &mut failed_match)
 }
 
-fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -> bool {
+fn glob_match_recursive(
+    pattern: &[char],
+    text: &[char],
+    pi: usize,
+    ti: usize,
+    depth: usize,
+    failed_match: &mut HashSet<(usize, usize)>,
+) -> bool {
+    // Safety guard for extremely deep recursion stacks
+    if depth > MAX_RECURSION_DEPTH {
+        return false;
+    }
+
     // Base case: pattern exhausted
     if pi == pattern.len() {
         return ti == text.len();
     }
 
-    match pattern[pi] {
+    // Memoization optimization to prevent computing a known attempt
+    if failed_match.contains(&(pi, ti)) {
+        return false;
+    }
+
+    let match_attempt: bool = match pattern[pi] {
         '*' => {
+            // Optimize consecutive '*', so '*****' gets parsed as a single '*'
+            let mut next_non_star_idx = pi + 1;
+            while next_non_star_idx < pattern.len() && pattern[next_non_star_idx] == '*' {
+                next_non_star_idx += 1;
+            }
+
             // Try matching * with 0 or more characters
             for i in ti..=text.len() {
-                if glob_match_recursive(pattern, text, pi + 1, i) {
+                if glob_match_recursive(
+                    pattern,
+                    text,
+                    next_non_star_idx,
+                    i,
+                    depth + 1,
+                    failed_match,
+                ) {
                     return true;
                 }
             }
@@ -33,7 +72,7 @@ fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -
         '?' => {
             // Match exactly one character
             if ti < text.len() {
-                glob_match_recursive(pattern, text, pi + 1, ti + 1)
+                glob_match_recursive(pattern, text, pi + 1, ti + 1, depth + 1, failed_match)
             } else {
                 false
             }
@@ -45,7 +84,7 @@ fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -
                 None => ('\\', pi + 1),
             };
             if ti < text.len() && text[ti] == expected {
-                glob_match_recursive(pattern, text, next_pi, ti + 1)
+                glob_match_recursive(pattern, text, next_pi, ti + 1, depth + 1, failed_match)
             } else {
                 false
             }
@@ -53,7 +92,7 @@ fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -
         '[' => {
             if ti < text.len() {
                 if let Some((true, next_pi)) = match_char_from_group(pattern, pi, text[ti]) {
-                    glob_match_recursive(pattern, text, next_pi, ti + 1)
+                    glob_match_recursive(pattern, text, next_pi, ti + 1, depth + 1, failed_match)
                 } else {
                     false
                 }
@@ -64,12 +103,19 @@ fn glob_match_recursive(pattern: &[char], text: &[char], pi: usize, ti: usize) -
         c => {
             // Match literal character
             if ti < text.len() && text[ti] == c {
-                glob_match_recursive(pattern, text, pi + 1, ti + 1)
+                glob_match_recursive(pattern, text, pi + 1, ti + 1, depth + 1, failed_match)
             } else {
                 false
             }
         }
+    };
+
+    // Only store failed matches to prevent unnecessary future attempts
+    if !match_attempt {
+        failed_match.insert((pi, ti));
     }
+
+    match_attempt
 }
 
 /// Parse a `[...]` character group starting at `pattern[pi]` (`'['`) and test `target` against it.
@@ -296,5 +342,43 @@ mod tests {
         assert!(!glob_match("key?_*", "key12_value"));
         assert!(glob_match("*?*", "a"));
         assert!(!glob_match("*?*", ""));
+    }
+
+    #[test]
+    fn test_glob_match_backtracking_and_depth_limit() {
+        let start = std::time::Instant::now();
+
+        // CVE-2022-36021 style exponential backtracking traps
+        let text_50a = "a".repeat(50);
+        let text_50a_b = format!("{}b", text_50a);
+        assert!(!glob_match("*a*a*a*a*a*a*a*a*a*a*b", &text_50a));
+        assert!(glob_match("*a*a*a*a*a*a*a*a*a*a*b", &text_50a_b));
+
+        // Redundant consecutive '*'s + character groups
+        let stars_b = format!("{}b", "*".repeat(30));
+        assert!(!glob_match(&stars_b, &text_50a));
+        assert!(glob_match(&stars_b, &text_50a_b));
+        assert!(!glob_match("*[a-z]*[a-z]*[a-z]*[a-z]*[a-z]*9", &text_50a));
+
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(100),
+            "glob backtracking took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Long text with '*' only consumes depth per pattern step, not per text char
+        assert!(glob_match(
+            "user:*",
+            &format!("user:{}", "x".repeat(10_000))
+        ));
+
+        // Exact recursion depth boundary (protects against stack overflow)
+        let at_limit_pat = "?".repeat(MAX_RECURSION_DEPTH);
+        let at_limit_txt = "a".repeat(MAX_RECURSION_DEPTH);
+        assert!(glob_match(&at_limit_pat, &at_limit_txt));
+
+        let over_limit_pat = "?".repeat(MAX_RECURSION_DEPTH + 1);
+        let over_limit_txt = "a".repeat(MAX_RECURSION_DEPTH + 1);
+        assert!(!glob_match(&over_limit_pat, &over_limit_txt));
     }
 }
