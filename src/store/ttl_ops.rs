@@ -170,7 +170,7 @@ mod tests {
         store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
 
         let ttl = store.ttl("key").await;
-        assert!(ttl >= 9 && ttl <= 10);
+        assert!((9..=10).contains(&ttl));
     }
 
     #[tokio::test]

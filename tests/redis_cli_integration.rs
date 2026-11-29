@@ -298,7 +298,7 @@ fn test_redis_cli_expire_ttl() {
     let result = run_redis_cli(&["TTL", "ttlkey"]);
     assert!(result.is_ok(), "TTL failed: {:?}", result);
     let ttl: i64 = result.unwrap().parse().unwrap();
-    assert!(ttl >= 99 && ttl <= 100, "TTL was {}", ttl);
+    assert!((99..=100).contains(&ttl), "TTL was {}", ttl);
 }
 
 #[test]
