@@ -2,6 +2,7 @@ mod glob;
 mod hash_ops;
 mod list_ops;
 mod set_ops;
+mod skiplist;
 mod string_ops;
 mod ttl_ops;
 pub mod value;
