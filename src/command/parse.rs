@@ -36,3 +36,26 @@ pub fn extract_integer(value: &RespValue) -> Result<i64> {
         _ => Err(anyhow!("ERR value is not an integer or out of range")),
     }
 }
+
+pub fn extract_float(value: &RespValue) -> Result<f64> {
+    match value {
+        RespValue::Integer(i) => Ok(*i as f64),
+        RespValue::BulkString(Some(bytes)) => {
+            let s = std::str::from_utf8(bytes)?;
+            parse_float_str(s)
+        }
+        RespValue::SimpleString(s) => parse_float_str(s),
+        _ => Err(anyhow!("ERR value is not a valid float")),
+    }
+}
+
+fn parse_float_str(s: &str) -> Result<f64> {
+    let val = s
+        .parse::<f64>()
+        .map_err(|_| anyhow!("ERR value is not a valid float"))?;
+    if val.is_nan() {
+        return Err(anyhow!("ERR value is not a valid float"));
+    }
+
+    Ok(val)
+}

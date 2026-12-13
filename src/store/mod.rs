@@ -5,6 +5,8 @@ mod set_ops;
 mod skiplist;
 mod string_ops;
 mod ttl_ops;
+mod zset_ops;
+
 pub mod value;
 
 pub use value::StoredValue;

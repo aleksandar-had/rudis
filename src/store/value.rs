@@ -1,3 +1,4 @@
+use super::zset_ops::ZSet;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -10,6 +11,7 @@ pub enum DataType {
     List(VecDeque<Vec<u8>>),
     Set(HashSet<Vec<u8>>),
     Hash(HashMap<Vec<u8>, Vec<u8>>),
+    ZSet(ZSet),
 }
 
 /// A stored value with optional expiration
@@ -85,6 +87,20 @@ impl StoredValue {
     pub fn expect_hash_mut(&mut self) -> Result<&mut HashMap<Vec<u8>, Vec<u8>>, String> {
         match &mut self.data {
             DataType::Hash(hash) => Ok(hash),
+            _ => Err(WRONGTYPE_ERR.to_string()),
+        }
+    }
+
+    pub fn expect_zset(&self) -> Result<&ZSet, String> {
+        match &self.data {
+            DataType::ZSet(set) => Ok(set),
+            _ => Err(WRONGTYPE_ERR.to_string()),
+        }
+    }
+
+    pub fn expect_zset_mut(&mut self) -> Result<&mut ZSet, String> {
+        match &mut self.data {
+            DataType::ZSet(set) => Ok(set),
             _ => Err(WRONGTYPE_ERR.to_string()),
         }
     }

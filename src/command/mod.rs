@@ -4,6 +4,7 @@ mod parse;
 mod set_cmds;
 mod string_cmds;
 mod ttl_cmds;
+mod zset_cmds;
 
 use crate::resp::RespValue;
 use crate::store::Store;
@@ -48,6 +49,13 @@ pub enum Command {
     HDel(String, Vec<Vec<u8>>),
     HGetAll(String),
     HLen(String),
+    // Ordered Set (ZSet) commands
+    ZAdd(String, Vec<(f64, Vec<u8>)>),
+    ZRem(String, Vec<Vec<u8>>),
+    ZRange(String, i64, i64),
+    ZRank(String, Vec<u8>),
+    ZScore(String, Vec<u8>),
+    ZCard(String),
 }
 
 impl Command {
@@ -91,6 +99,12 @@ impl Command {
                     "HDEL" => hash_cmds::parse_hdel(args),
                     "HGETALL" => hash_cmds::parse_hgetall(args),
                     "HLEN" => hash_cmds::parse_hlen(args),
+                    "ZADD" => zset_cmds::parse_zadd(args),
+                    "ZREM" => zset_cmds::parse_zrem(args),
+                    "ZCARD" => zset_cmds::parse_zcard(args),
+                    "ZRANGE" => zset_cmds::parse_zrange(args),
+                    "ZRANK" => zset_cmds::parse_zrank(args),
+                    "ZSCORE" => zset_cmds::parse_zscore(args),
                     _ => Err(anyhow!("ERR unknown command '{}'", cmd_name)),
                 }
             }
@@ -294,6 +308,40 @@ impl Command {
 
             Command::HLen(key) => match store.hlen(key).await {
                 Ok(len) => RespValue::Integer(len),
+                Err(e) => RespValue::Error(e),
+            },
+
+            // ZSet (Ordered Set) commands
+            Command::ZAdd(key, entries) => match store.zadd(key.clone(), entries.clone()).await {
+                Ok(added) => RespValue::Integer(added),
+                Err(e) => RespValue::Error(e),
+            },
+            Command::ZRem(key, members) => match store.zrem(key, members.clone()).await {
+                Ok(removed) => RespValue::Integer(removed),
+                Err(e) => RespValue::Error(e),
+            },
+            Command::ZCard(key) => match store.zcard(key).await {
+                Ok(n) => RespValue::Integer(n),
+                Err(e) => RespValue::Error(e),
+            },
+            Command::ZRange(key, start, stop) => match store.zrange(key, *start, *stop).await {
+                Ok(members) => {
+                    let resp_values: Vec<RespValue> = members
+                        .into_iter()
+                        .map(|m| RespValue::BulkString(Some(m)))
+                        .collect();
+                    RespValue::Array(Some(resp_values))
+                }
+                Err(e) => RespValue::Error(e),
+            },
+            Command::ZRank(key, member) => match store.zrank(key, member).await {
+                Ok(Some(rank)) => RespValue::Integer(rank),
+                Ok(None) => RespValue::BulkString(None),
+                Err(e) => RespValue::Error(e),
+            },
+            Command::ZScore(key, member) => match store.zscore(key, member).await {
+                Ok(Some(score)) => RespValue::BulkString(Some(score.to_string().into_bytes())),
+                Ok(None) => RespValue::BulkString(None),
                 Err(e) => RespValue::Error(e),
             },
         }

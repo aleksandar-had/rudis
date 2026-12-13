@@ -13,9 +13,6 @@
 //! Summing `span` along any active level `0..level` from `HEAD_IDX` to `None` equals `len`,
 //! enabling `O(log N)` positional `rank` and `range_by_rank` queries.
 
-// TODO(phase-4.5): Remove once `SkipList` is wired into `Store`.
-#![allow(dead_code)]
-
 use std::cmp::Ordering;
 
 /// Maximum levels per node, matching Redis's `ZSKIPLIST_MAXLEVEL`.
@@ -122,6 +119,7 @@ impl SkipList {
     }
 
     /// Lazily iterates over `(score, member)` pairs in ascending order along level `0`.
+    #[allow(dead_code)]
     pub fn iter_entries(&self) -> impl Iterator<Item = (f64, &[u8])> {
         std::iter::successors(self.nodes[HEAD_IDX].levels[0].forward, |&idx| {
             self.nodes[idx].levels[0].forward
@@ -130,6 +128,7 @@ impl SkipList {
     }
 
     /// Collects all `(score, member)` pairs into a `Vec` in ascending order (`O(N)`).
+    #[allow(dead_code)]
     pub fn entries(&self) -> Vec<(f64, &[u8])> {
         self.iter_entries().collect()
     }
