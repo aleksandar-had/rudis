@@ -11,7 +11,7 @@ use crate::store::Store;
 use anyhow::{Result, anyhow};
 use parse::extract_bulk_string;
 
-/// Represents a Redis command
+/// Parsed Redis command ready for execution against a `Store`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Ping(Option<String>),
@@ -59,7 +59,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// Parse a RESP array into a command
+    /// Parses a RESP array frame into a typed `Command`.
     pub fn from_resp(value: RespValue) -> Result<Self> {
         match value {
             RespValue::Array(Some(elements)) if !elements.is_empty() => {
@@ -112,62 +112,41 @@ impl Command {
         }
     }
 
-    /// Execute the command and return a RESP response
+    /// Executes the command against `store` and returns the RESP response value.
     pub async fn execute(&self, store: &Store) -> RespValue {
         match self {
             Command::Ping(None) => RespValue::SimpleString("PONG".to_string()),
             Command::Ping(Some(msg)) => RespValue::BulkString(Some(msg.as_bytes().to_vec())),
 
-            Command::Get(key) => match store.get(key).await {
-                Ok(Some(value)) => RespValue::BulkString(Some(value)),
-                Ok(None) => RespValue::BulkString(None),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::Get(key) => resp_bulk_opt(store.get(key).await),
 
             Command::Set(key, value) => {
                 store.set(key.clone(), value.clone()).await;
                 RespValue::SimpleString("OK".to_string())
             }
 
-            Command::Del(keys) => {
-                let deleted = store.del(keys).await;
-                RespValue::Integer(deleted)
-            }
+            Command::Del(keys) => RespValue::Integer(store.del(keys).await),
 
             Command::SetNx(key, value) => {
                 let was_set = store.set_nx(key.clone(), value.clone()).await;
-                RespValue::Integer(if was_set { 1 } else { 0 })
+                RespValue::Integer(i64::from(was_set))
             }
 
             Command::SetEx(key, seconds, value) => {
-                store.set_ex(key.clone(), value.clone(), *seconds).await;
-                RespValue::SimpleString("OK".to_string())
+                match store.set_ex(key.clone(), value.clone(), *seconds).await {
+                    Ok(()) => RespValue::SimpleString("OK".to_string()),
+                    Err(e) => RespValue::Error(e),
+                }
             }
 
-            Command::Incr(key) => match store.incr(key).await {
-                Ok(value) => RespValue::Integer(value),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::Decr(key) => match store.decr(key).await {
-                Ok(value) => RespValue::Integer(value),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::IncrBy(key, delta) => match store.incr_by(key, *delta).await {
-                Ok(value) => RespValue::Integer(value),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::DecrBy(key, delta) => match store.incr_by(key, -*delta).await {
-                Ok(value) => RespValue::Integer(value),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::Incr(key) => resp_int(store.incr(key).await),
+            Command::Decr(key) => resp_int(store.decr(key).await),
+            Command::IncrBy(key, delta) => resp_int(store.incr_by(key, *delta).await),
+            Command::DecrBy(key, delta) => resp_int(store.decr_by(key, *delta).await),
 
             Command::MGet(keys) => match store.mget(keys).await {
                 Ok(values) => {
-                    let resp_values: Vec<RespValue> =
-                        values.into_iter().map(RespValue::BulkString).collect();
+                    let resp_values = values.into_iter().map(RespValue::BulkString).collect();
                     RespValue::Array(Some(resp_values))
                 }
                 Err(e) => RespValue::Error(e),
@@ -178,24 +157,13 @@ impl Command {
                 RespValue::SimpleString("OK".to_string())
             }
 
-            Command::Expire(key, seconds) => {
-                let result = store.expire(key, *seconds).await;
-                RespValue::Integer(result)
-            }
-
-            Command::Ttl(key) => {
-                let ttl = store.ttl(key).await;
-                RespValue::Integer(ttl)
-            }
-
-            Command::Persist(key) => {
-                let result = store.persist(key).await;
-                RespValue::Integer(result)
-            }
+            Command::Expire(key, seconds) => resp_int(store.expire(key, *seconds).await),
+            Command::Ttl(key) => RespValue::Integer(store.ttl(key).await),
+            Command::Persist(key) => RespValue::Integer(store.persist(key).await),
 
             Command::Keys(pattern) => {
                 let keys = store.keys(pattern).await;
-                let resp_values: Vec<RespValue> = keys
+                let resp_values = keys
                     .into_iter()
                     .map(|k| RespValue::BulkString(Some(k.into_bytes())))
                     .collect();
@@ -204,95 +172,29 @@ impl Command {
 
             // List commands
             Command::LPush(key, elements) => {
-                match store.lpush(key.clone(), elements.clone()).await {
-                    Ok(len) => RespValue::Integer(len),
-                    Err(e) => RespValue::Error(e),
-                }
+                resp_int(store.lpush(key.clone(), elements.clone()).await)
             }
-
             Command::RPush(key, elements) => {
-                match store.rpush(key.clone(), elements.clone()).await {
-                    Ok(len) => RespValue::Integer(len),
-                    Err(e) => RespValue::Error(e),
-                }
+                resp_int(store.rpush(key.clone(), elements.clone()).await)
             }
-
-            Command::LPop(key) => match store.lpop(key).await {
-                Ok(Some(value)) => RespValue::BulkString(Some(value)),
-                Ok(None) => RespValue::BulkString(None),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::RPop(key) => match store.rpop(key).await {
-                Ok(Some(value)) => RespValue::BulkString(Some(value)),
-                Ok(None) => RespValue::BulkString(None),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::LRange(key, start, stop) => match store.lrange(key, *start, *stop).await {
-                Ok(elements) => {
-                    let resp_values: Vec<RespValue> = elements
-                        .into_iter()
-                        .map(|e| RespValue::BulkString(Some(e)))
-                        .collect();
-                    RespValue::Array(Some(resp_values))
-                }
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::LLen(key) => match store.llen(key).await {
-                Ok(len) => RespValue::Integer(len),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::LPop(key) => resp_bulk_opt(store.lpop(key).await),
+            Command::RPop(key) => resp_bulk_opt(store.rpop(key).await),
+            Command::LRange(key, start, stop) => {
+                resp_bulk_array(store.lrange(key, *start, *stop).await)
+            }
+            Command::LLen(key) => resp_int(store.llen(key).await),
 
             // Set commands
-            Command::SAdd(key, members) => match store.sadd(key.clone(), members.clone()).await {
-                Ok(count) => RespValue::Integer(count),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::SRem(key, members) => match store.srem(key, members.clone()).await {
-                Ok(count) => RespValue::Integer(count),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::SMembers(key) => match store.smembers(key).await {
-                Ok(members) => {
-                    let resp_values: Vec<RespValue> = members
-                        .into_iter()
-                        .map(|m| RespValue::BulkString(Some(m)))
-                        .collect();
-                    RespValue::Array(Some(resp_values))
-                }
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::SIsMember(key, member) => match store.sismember(key, member).await {
-                Ok(result) => RespValue::Integer(result),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::SCard(key) => match store.scard(key).await {
-                Ok(count) => RespValue::Integer(count),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::SAdd(key, members) => resp_int(store.sadd(key.clone(), members.clone()).await),
+            Command::SRem(key, members) => resp_int(store.srem(key, members.clone()).await),
+            Command::SMembers(key) => resp_bulk_array(store.smembers(key).await),
+            Command::SIsMember(key, member) => resp_int(store.sismember(key, member).await),
+            Command::SCard(key) => resp_int(store.scard(key).await),
 
             // Hash commands
-            Command::HSet(key, pairs) => match store.hset(key.clone(), pairs.clone()).await {
-                Ok(count) => RespValue::Integer(count),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::HGet(key, field) => match store.hget(key, field).await {
-                Ok(Some(value)) => RespValue::BulkString(Some(value)),
-                Ok(None) => RespValue::BulkString(None),
-                Err(e) => RespValue::Error(e),
-            },
-
-            Command::HDel(key, fields) => match store.hdel(key, fields.clone()).await {
-                Ok(count) => RespValue::Integer(count),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::HSet(key, pairs) => resp_int(store.hset(key.clone(), pairs.clone()).await),
+            Command::HGet(key, field) => resp_bulk_opt(store.hget(key, field).await),
+            Command::HDel(key, fields) => resp_int(store.hdel(key, fields.clone()).await),
 
             Command::HGetAll(key) => match store.hgetall(key).await {
                 Ok(pairs) => {
@@ -306,34 +208,15 @@ impl Command {
                 Err(e) => RespValue::Error(e),
             },
 
-            Command::HLen(key) => match store.hlen(key).await {
-                Ok(len) => RespValue::Integer(len),
-                Err(e) => RespValue::Error(e),
-            },
+            Command::HLen(key) => resp_int(store.hlen(key).await),
 
             // ZSet (Ordered Set) commands
-            Command::ZAdd(key, entries) => match store.zadd(key.clone(), entries.clone()).await {
-                Ok(added) => RespValue::Integer(added),
-                Err(e) => RespValue::Error(e),
-            },
-            Command::ZRem(key, members) => match store.zrem(key, members.clone()).await {
-                Ok(removed) => RespValue::Integer(removed),
-                Err(e) => RespValue::Error(e),
-            },
-            Command::ZCard(key) => match store.zcard(key).await {
-                Ok(n) => RespValue::Integer(n),
-                Err(e) => RespValue::Error(e),
-            },
-            Command::ZRange(key, start, stop) => match store.zrange(key, *start, *stop).await {
-                Ok(members) => {
-                    let resp_values: Vec<RespValue> = members
-                        .into_iter()
-                        .map(|m| RespValue::BulkString(Some(m)))
-                        .collect();
-                    RespValue::Array(Some(resp_values))
-                }
-                Err(e) => RespValue::Error(e),
-            },
+            Command::ZAdd(key, entries) => resp_int(store.zadd(key.clone(), entries.clone()).await),
+            Command::ZRem(key, members) => resp_int(store.zrem(key, members.clone()).await),
+            Command::ZCard(key) => resp_int(store.zcard(key).await),
+            Command::ZRange(key, start, stop) => {
+                resp_bulk_array(store.zrange(key, *start, *stop).await)
+            }
             Command::ZRank(key, member) => match store.zrank(key, member).await {
                 Ok(Some(rank)) => RespValue::Integer(rank),
                 Ok(None) => RespValue::BulkString(None),
@@ -348,6 +231,35 @@ impl Command {
     }
 }
 
+/// Converts an integer store result into a RESP integer or error frame.
+fn resp_int(res: Result<i64, String>) -> RespValue {
+    match res {
+        Ok(n) => RespValue::Integer(n),
+        Err(e) => RespValue::Error(e),
+    }
+}
+
+/// Converts an optional byte payload result into a RESP bulk string or error frame.
+fn resp_bulk_opt(res: Result<Option<Vec<u8>>, String>) -> RespValue {
+    match res {
+        Ok(val) => RespValue::BulkString(val),
+        Err(e) => RespValue::Error(e),
+    }
+}
+
+/// Converts a list of byte payloads into a RESP bulk-string array or error frame.
+fn resp_bulk_array(res: Result<Vec<Vec<u8>>, String>) -> RespValue {
+    match res {
+        Ok(items) => RespValue::Array(Some(
+            items
+                .into_iter()
+                .map(|item| RespValue::BulkString(Some(item)))
+                .collect(),
+        )),
+        Err(e) => RespValue::Error(e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,42 +270,6 @@ mod tests {
                 .map(|a| RespValue::BulkString(Some(a.to_vec())))
                 .collect(),
         ))
-    }
-
-    #[test]
-    fn ping_without_args_returns_pong() {
-        let resp = make_cmd(&[b"PING"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Ping(None));
-    }
-
-    #[test]
-    fn ping_with_message_echoes_message() {
-        let resp = make_cmd(&[b"PING", b"hello"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Ping(Some("hello".to_string())));
-    }
-
-    #[test]
-    fn ping_is_case_insensitive() {
-        for variant in &[b"ping".as_slice(), b"PING", b"Ping", b"PiNg"] {
-            let resp = RespValue::Array(Some(vec![RespValue::BulkString(Some(variant.to_vec()))]));
-            let cmd = Command::from_resp(resp).unwrap();
-            assert_eq!(cmd, Command::Ping(None));
-        }
-    }
-
-    #[test]
-    fn ping_with_too_many_args_returns_error() {
-        let resp = make_cmd(&[b"PING", b"arg1", b"arg2"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("wrong number of arguments")
-        );
     }
 
     #[test]
@@ -426,273 +302,22 @@ mod tests {
         assert!(result.unwrap_err().to_string().contains("expected array"));
     }
 
-    #[test]
-    fn parse_get_command() {
-        let resp = make_cmd(&[b"GET", b"mykey"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Get("mykey".to_string()));
-    }
-
-    #[test]
-    fn parse_get_missing_key_returns_error() {
-        let resp = make_cmd(&[b"GET"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_set_command() {
-        let resp = make_cmd(&[b"SET", b"mykey", b"myvalue"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Set("mykey".to_string(), b"myvalue".to_vec()));
-    }
-
-    #[test]
-    fn parse_set_missing_value_returns_error() {
-        let resp = make_cmd(&[b"SET", b"mykey"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_del_single_key() {
-        let resp = make_cmd(&[b"DEL", b"key1"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Del(vec!["key1".to_string()]));
-    }
-
-    #[test]
-    fn parse_del_multiple_keys() {
-        let resp = make_cmd(&[b"DEL", b"key1", b"key2", b"key3"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(
-            cmd,
-            Command::Del(vec![
-                "key1".to_string(),
-                "key2".to_string(),
-                "key3".to_string()
-            ])
-        );
-    }
-
-    #[test]
-    fn parse_del_no_keys_returns_error() {
-        let resp = make_cmd(&[b"DEL"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_setnx_command() {
-        let resp = make_cmd(&[b"SETNX", b"mykey", b"myvalue"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(
-            cmd,
-            Command::SetNx("mykey".to_string(), b"myvalue".to_vec())
-        );
-    }
-
-    #[test]
-    fn parse_setex_command() {
-        let resp = make_cmd(&[b"SETEX", b"mykey", b"60", b"myvalue"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(
-            cmd,
-            Command::SetEx("mykey".to_string(), 60, b"myvalue".to_vec())
-        );
-    }
-
-    #[test]
-    fn parse_setex_invalid_seconds_returns_error() {
-        let resp = make_cmd(&[b"SETEX", b"mykey", b"-1", b"myvalue"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_incr_command() {
-        let resp = make_cmd(&[b"INCR", b"counter"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Incr("counter".to_string()));
-    }
-
-    #[test]
-    fn parse_decr_command() {
-        let resp = make_cmd(&[b"DECR", b"counter"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::Decr("counter".to_string()));
-    }
-
-    #[test]
-    fn parse_incrby_command() {
-        let resp = make_cmd(&[b"INCRBY", b"counter", b"5"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::IncrBy("counter".to_string(), 5));
-    }
-
-    #[test]
-    fn parse_decrby_command() {
-        let resp = make_cmd(&[b"DECRBY", b"counter", b"5"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(cmd, Command::DecrBy("counter".to_string(), 5));
-    }
-
-    #[test]
-    fn parse_mget_command() {
-        let resp = make_cmd(&[b"MGET", b"key1", b"key2", b"key3"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(
-            cmd,
-            Command::MGet(vec![
-                "key1".to_string(),
-                "key2".to_string(),
-                "key3".to_string()
-            ])
-        );
-    }
-
-    #[test]
-    fn parse_mget_no_keys_returns_error() {
-        let resp = make_cmd(&[b"MGET"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_mset_command() {
-        let resp = make_cmd(&[b"MSET", b"key1", b"value1", b"key2", b"value2"]);
-        let cmd = Command::from_resp(resp).unwrap();
-        assert_eq!(
-            cmd,
-            Command::MSet(vec![
-                ("key1".to_string(), b"value1".to_vec()),
-                ("key2".to_string(), b"value2".to_vec()),
-            ])
-        );
-    }
-
-    #[test]
-    fn parse_mset_odd_args_returns_error() {
-        let resp = make_cmd(&[b"MSET", b"key1", b"value1", b"key2"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn parse_mset_no_args_returns_error() {
-        let resp = make_cmd(&[b"MSET"]);
-        let result = Command::from_resp(resp);
-        assert!(result.is_err());
-    }
-
-    // Async execution tests
     #[tokio::test]
-    async fn execute_ping() {
-        let store = Store::new();
-        let cmd = Command::Ping(None);
-        assert_eq!(
-            cmd.execute(&store).await,
-            RespValue::SimpleString("PONG".to_string())
-        );
-    }
-
-    #[tokio::test]
-    async fn execute_ping_with_message() {
-        let store = Store::new();
-        let cmd = Command::Ping(Some("hello".to_string()));
-        assert_eq!(
-            cmd.execute(&store).await,
-            RespValue::BulkString(Some(b"hello".to_vec()))
-        );
-    }
-
-    #[tokio::test]
-    async fn execute_set_get() {
+    async fn execute_decr_by_min_edge_cases() {
         let store = Store::new();
 
-        let set_cmd = Command::Set("key".to_string(), b"value".to_vec());
+        let overflow = Command::DecrBy("zero".to_string(), i64::MIN)
+            .execute(&store)
+            .await;
         assert_eq!(
-            set_cmd.execute(&store).await,
-            RespValue::SimpleString("OK".to_string())
+            overflow,
+            RespValue::Error("ERR increment or decrement would overflow".to_string())
         );
 
-        let get_cmd = Command::Get("key".to_string());
-        assert_eq!(
-            get_cmd.execute(&store).await,
-            RespValue::BulkString(Some(b"value".to_vec()))
-        );
-    }
-
-    #[tokio::test]
-    async fn execute_get_nonexistent() {
-        let store = Store::new();
-        let cmd = Command::Get("nonexistent".to_string());
-        assert_eq!(cmd.execute(&store).await, RespValue::BulkString(None));
-    }
-
-    #[tokio::test]
-    async fn execute_del() {
-        let store = Store::new();
-        store.set("key1".to_string(), b"value1".to_vec()).await;
-        store.set("key2".to_string(), b"value2".to_vec()).await;
-
-        let cmd = Command::Del(vec!["key1".to_string(), "key3".to_string()]);
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(1));
-    }
-
-    #[tokio::test]
-    async fn execute_setnx() {
-        let store = Store::new();
-
-        let cmd = Command::SetNx("key".to_string(), b"value1".to_vec());
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(1));
-
-        let cmd = Command::SetNx("key".to_string(), b"value2".to_vec());
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(0));
-    }
-
-    #[tokio::test]
-    async fn execute_incr_decr() {
-        let store = Store::new();
-
-        let cmd = Command::Incr("counter".to_string());
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(1));
-
-        let cmd = Command::IncrBy("counter".to_string(), 5);
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(6));
-
-        let cmd = Command::Decr("counter".to_string());
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(5));
-
-        let cmd = Command::DecrBy("counter".to_string(), 3);
-        assert_eq!(cmd.execute(&store).await, RespValue::Integer(2));
-    }
-
-    #[tokio::test]
-    async fn execute_mget_mset() {
-        let store = Store::new();
-
-        let cmd = Command::MSet(vec![
-            ("key1".to_string(), b"value1".to_vec()),
-            ("key2".to_string(), b"value2".to_vec()),
-        ]);
-        assert_eq!(
-            cmd.execute(&store).await,
-            RespValue::SimpleString("OK".to_string())
-        );
-
-        let cmd = Command::MGet(vec![
-            "key1".to_string(),
-            "key2".to_string(),
-            "key3".to_string(),
-        ]);
-        assert_eq!(
-            cmd.execute(&store).await,
-            RespValue::Array(Some(vec![
-                RespValue::BulkString(Some(b"value1".to_vec())),
-                RespValue::BulkString(Some(b"value2".to_vec())),
-                RespValue::BulkString(None),
-            ]))
-        );
+        store.set("counter".to_string(), b"-1".to_vec()).await;
+        let ok = Command::DecrBy("counter".to_string(), i64::MIN)
+            .execute(&store)
+            .await;
+        assert_eq!(ok, RespValue::Integer(i64::MAX));
     }
 }

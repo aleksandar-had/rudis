@@ -3,9 +3,7 @@ use std::{
     collections::HashSet,
 };
 
-// Matches Redis's 1000 nesting limit and stays well within 2 MiB debug/Tokio thread stacks.
-// TODO: Rework `glob_match_recursive` to step over non-`*` tokens iteratively in a loop
-// (like Redis's `stringmatchlen`) so only `*` branches consume stack frames.
+// Matches Redis's 1000-frame nesting limit and stays well within 2 MiB Tokio thread stacks.
 const MAX_RECURSION_DEPTH: usize = 1000;
 
 /// Match `text` against a Redis-style glob `pattern`.
@@ -31,30 +29,27 @@ fn glob_match_recursive(
     depth: usize,
     failed_match: &mut HashSet<(usize, usize)>,
 ) -> bool {
-    // Safety guard for extremely deep recursion stacks
     if depth > MAX_RECURSION_DEPTH {
         return false;
     }
 
-    // Base case: pattern exhausted
     if pi == pattern.len() {
         return ti == text.len();
     }
 
-    // Memoization optimization to prevent computing a known attempt
+    // Skip states already proven not to match to avoid exponential backtracking.
     if failed_match.contains(&(pi, ti)) {
         return false;
     }
 
     let match_attempt: bool = match pattern[pi] {
         '*' => {
-            // Optimize consecutive '*', so '*****' gets parsed as a single '*'
+            // Collapse consecutive '*' so '*****' only branches once.
             let mut next_non_star_idx = pi + 1;
             while next_non_star_idx < pattern.len() && pattern[next_non_star_idx] == '*' {
                 next_non_star_idx += 1;
             }
 
-            // Try matching * with 0 or more characters
             for i in ti..=text.len() {
                 if glob_match_recursive(
                     pattern,
@@ -70,7 +65,6 @@ fn glob_match_recursive(
             false
         }
         '?' => {
-            // Match exactly one character
             if ti < text.len() {
                 glob_match_recursive(pattern, text, pi + 1, ti + 1, depth + 1, failed_match)
             } else {
@@ -78,7 +72,7 @@ fn glob_match_recursive(
             }
         }
         '\\' => {
-            // Match an escaped character
+            // Trailing '\' with no following character matches a literal '\'.
             let (expected, next_pi) = match pattern.get(pi + 1) {
                 Some(&escaped) => (escaped, pi + 2),
                 None => ('\\', pi + 1),
@@ -101,7 +95,6 @@ fn glob_match_recursive(
             }
         }
         c => {
-            // Match literal character
             if ti < text.len() && text[ti] == c {
                 glob_match_recursive(pattern, text, pi + 1, ti + 1, depth + 1, failed_match)
             } else {
@@ -110,7 +103,6 @@ fn glob_match_recursive(
         }
     };
 
-    // Only store failed matches to prevent unnecessary future attempts
     if !match_attempt {
         failed_match.insert((pi, ti));
     }
@@ -132,26 +124,21 @@ fn match_char_from_group(pattern: &[char], pi: usize, target: char) -> Option<(b
     }
 
     while idx < pattern.len() {
-        // An unescaped closing bracket marks a complete group
-        // If the function doesn't enter this block at some point, then the group syntax is malformed
         if pattern[idx] == ']' {
             let matched = if negated { !matched } else { matched };
             return Some((matched, idx + 1));
         }
 
         if pattern[idx] == '\\' {
-            // Parse escaped chars directly
             if idx + 1 < pattern.len() {
                 matched = matched || pattern[idx + 1] == target;
                 idx += 2;
             } else {
-                // A malformed group such as "[ab\"
+                // Unterminated escape at end of group (e.g. "[ab\\").
                 return None;
             }
         } else if idx + 2 < pattern.len() && pattern[idx + 1] == '-' && pattern[idx + 2] != ']' {
-            // Anticipate ranges and treat them specially, e.g. a-z, A-Z, 0-9, 0-a
-            // Follow Redis' behavior of swapping start..end if start > end, so "z-a" becomes "a-z"
-            // I know I can use Ord built-in comparison a.min(b), IMO it reads poorly, hence the min(a, b)
+            // Redis swaps reversed character ranges so e.g. "[z-a]" matches "[a-z]".
             let start = min(pattern[idx], pattern[idx + 2]);
             let end = max(pattern[idx], pattern[idx + 2]);
 

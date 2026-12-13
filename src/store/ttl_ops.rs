@@ -4,10 +4,9 @@ use super::Store;
 use super::glob::glob_match;
 
 impl Store {
-    /// Set expiration on an existing key.
-    /// If seconds <= 0, deletes the key.
-    /// Returns 1 if timeout was set/key was deleted, 0 if key doesn't exist.
-    pub async fn expire(&self, key: &str, seconds: i64) -> i64 {
+    /// Sets expiration on an existing key, or deletes it when `seconds <= 0`.
+    /// Returns `Ok(1)` if updated or deleted, `Ok(0)` if missing, or `Err` on `Instant` overflow.
+    pub async fn expire(&self, key: &str, seconds: i64) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
 
         if seconds <= 0 {
@@ -15,26 +14,29 @@ impl Store {
                 && !value.is_expired()
             {
                 write_guard.remove(key);
-                return 1;
+                return Ok(1);
             }
             write_guard.remove(key);
-            return 0;
+            return Ok(0);
         }
+
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(seconds as u64))
+            .ok_or_else(|| "ERR Expiration time overflow".to_string())?;
 
         if let Some(value) = write_guard.get_mut(key) {
             if value.is_expired() {
                 write_guard.remove(key);
-                return 0;
+                return Ok(0);
             }
-            value.expires_at = Some(Instant::now() + Duration::from_secs(seconds as u64));
-            1
+            value.expires_at = Some(expires_at);
+            Ok(1)
         } else {
-            0
+            Ok(0)
         }
     }
 
-    /// Get TTL of a key in seconds.
-    /// Returns -2 if key doesn't exist, -1 if key has no expiry, or remaining seconds.
+    /// Returns remaining TTL in seconds, `-1` if persistent, or `-2` if missing or expired.
     pub async fn ttl(&self, key: &str) -> i64 {
         let read_guard = self.data.read().await;
 
@@ -60,8 +62,7 @@ impl Store {
         }
     }
 
-    /// Remove expiration from a key.
-    /// Returns 1 if expiration was removed, 0 if key doesn't exist or had no expiry.
+    /// Removes expiration from `key`, returning `1` if cleared or `0` otherwise.
     pub async fn persist(&self, key: &str) -> i64 {
         let mut write_guard = self.data.write().await;
 
@@ -81,8 +82,7 @@ impl Store {
         }
     }
 
-    /// Get all non-expired keys matching a glob pattern (`*`, `?`, `[...]`, `[^...]`, `[a-z]`, `\`).
-    /// Lazily removes any expired keys encountered during the scan.
+    /// Returns all non-expired keys matching glob `pattern`, lazily removing expired keys.
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
         let read_guard = self.data.read().await;
         let mut matching_keys = Vec::new();
@@ -121,7 +121,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", 10).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(Some(b"value".to_vec())));
     }
 
@@ -129,7 +129,7 @@ mod tests {
     async fn test_expire_nonexistent_key() {
         let store = Store::new();
         let result = store.expire("nonexistent", 10).await;
-        assert_eq!(result, 0);
+        assert_eq!(result, Ok(0));
     }
 
     #[tokio::test]
@@ -138,7 +138,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", -1).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(None));
     }
 
@@ -148,7 +148,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", 0).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(None));
     }
 
@@ -156,7 +156,7 @@ mod tests {
     async fn test_expire_causes_expiration() {
         let store = Store::new();
         store.set("key".to_string(), b"value".to_vec()).await;
-        store.expire("key", 1).await;
+        store.expire("key", 1).await.unwrap();
 
         assert_eq!(store.get("key").await, Ok(Some(b"value".to_vec())));
 
@@ -167,7 +167,10 @@ mod tests {
     #[tokio::test]
     async fn test_ttl_with_expiration() {
         let store = Store::new();
-        store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
+        store
+            .set_ex("key".to_string(), b"value".to_vec(), 10)
+            .await
+            .unwrap();
 
         let ttl = store.ttl("key").await;
         assert!((9..=10).contains(&ttl));
@@ -192,7 +195,10 @@ mod tests {
     #[tokio::test]
     async fn test_persist_removes_expiration() {
         let store = Store::new();
-        store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
+        store
+            .set_ex("key".to_string(), b"value".to_vec(), 10)
+            .await
+            .unwrap();
 
         let result = store.persist("key").await;
         assert_eq!(result, 1);
@@ -259,7 +265,8 @@ mod tests {
         store.set("good".to_string(), b"value".to_vec()).await;
         store
             .set_ex("expired".to_string(), b"value".to_vec(), 1)
-            .await;
+            .await
+            .unwrap();
 
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -290,5 +297,15 @@ mod tests {
 
         let escaped_keys = store.keys(r"lit\*key").await;
         assert_eq!(escaped_keys, vec!["lit*key"]);
+    }
+
+    #[tokio::test]
+    async fn test_expire_overflow_returns_error() {
+        let store = Store::new();
+        store.set("key".to_string(), b"value".to_vec()).await;
+
+        let result = store.expire("key", i64::MAX).await;
+        assert!(result.is_err());
+        assert_eq!(store.ttl("key").await, -1);
     }
 }

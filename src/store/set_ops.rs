@@ -1,24 +1,14 @@
 use std::collections::HashSet;
 
-use super::Store;
-use super::value::{DataType, StoredValue};
+use super::value::DataType;
+use super::{Store, get_live_mut, get_or_insert_live};
 
 impl Store {
-    /// Add members to a set. Creates the set if it doesn't exist.
-    /// Returns the number of members that were added (not already present).
+    /// Adds `members` to the set at `key`, creating it if missing or expired.
+    /// Returns the number of newly inserted members, or a WRONGTYPE error.
     pub async fn sadd(&self, key: String, members: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
-
-        if let Some(existing) = write_guard.get(&key)
-            && existing.is_expired()
-        {
-            write_guard.remove(&key);
-        }
-
-        let stored = write_guard
-            .entry(key)
-            .or_insert_with(|| StoredValue::new(DataType::Set(HashSet::new())));
-
+        let stored = get_or_insert_live(&mut write_guard, key, || DataType::Set(HashSet::new()));
         let set = stored.expect_set_mut()?;
 
         let mut added = 0;
@@ -31,88 +21,55 @@ impl Store {
         Ok(added)
     }
 
-    /// Remove members from a set. Auto-deletes the set when it becomes empty.
-    /// Returns the number of members that were removed.
+    /// Removes `members` from the set at `key`, deleting `key` if the set becomes empty.
+    /// Returns the number of removed members, or a WRONGTYPE error.
     pub async fn srem(&self, key: &str, members: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
+        let Some(stored) = get_live_mut(&mut write_guard, key) else {
+            return Ok(0);
+        };
 
-        if let Some(stored) = write_guard.get_mut(key) {
-            if stored.is_expired() {
-                write_guard.remove(key);
-                return Ok(0);
+        let set = stored.expect_set_mut()?;
+        let mut removed = 0;
+        for member in &members {
+            if set.remove(member) {
+                removed += 1;
             }
-
-            let set = stored.expect_set_mut()?;
-
-            let mut removed = 0;
-            for member in &members {
-                if set.remove(member) {
-                    removed += 1;
-                }
-            }
-
-            if set.is_empty() {
-                write_guard.remove(key);
-            }
-
-            Ok(removed)
-        } else {
-            Ok(0)
         }
+
+        if set.is_empty() {
+            write_guard.remove(key);
+        }
+
+        Ok(removed)
     }
 
-    /// Get all members of a set. Returns empty vec for non-existent keys.
+    /// Returns all members of the set at `key`, or an empty `Vec` if missing.
     pub async fn smembers(&self, key: &str) -> Result<Vec<Vec<u8>>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(Vec::new());
-            }
-
-            let set = stored.expect_set()?;
-            Ok(set.iter().cloned().collect())
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(self
+            .read_live(key, |stored| {
+                Ok(stored.expect_set()?.iter().cloned().collect())
+            })
+            .await?
+            .unwrap_or_default())
     }
 
-    /// Check if a member exists in a set. Returns 1 if present, 0 otherwise.
+    /// Returns `1` if `member` is in the set at `key`, or `0` if absent or missing.
     pub async fn sismember(&self, key: &str, member: &[u8]) -> Result<i64, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(0);
-            }
-
-            let set = stored.expect_set()?;
-            Ok(if set.contains(member) { 1 } else { 0 })
-        } else {
-            Ok(0)
-        }
+        Ok(self
+            .read_live(key, |stored| {
+                Ok(i64::from(stored.expect_set()?.contains(member)))
+            })
+            .await?
+            .unwrap_or(0))
     }
 
-    /// Get the number of members in a set. Returns 0 for non-existent keys.
+    /// Returns the cardinality of the set at `key`, or `0` if missing.
     pub async fn scard(&self, key: &str) -> Result<i64, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(0);
-            }
-
-            let set = stored.expect_set()?;
-            Ok(set.len() as i64)
-        } else {
-            Ok(0)
-        }
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_set()?.len() as i64))
+            .await?
+            .unwrap_or(0))
     }
 }
 

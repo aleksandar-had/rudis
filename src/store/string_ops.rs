@@ -1,42 +1,33 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Store;
 use super::value::{DataType, StoredValue};
 
 impl Store {
-    /// Get a value by key, returns None if key doesn't exist or is expired.
-    /// Returns WRONGTYPE error if key holds a non-string value.
+    /// Returns the string value of `key`, or `None` if missing or expired.
+    /// Returns a WRONGTYPE error if `key` holds a non-string value.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
-        let read_guard = self.data.read().await;
-        if let Some(value) = read_guard.get(key) {
-            if value.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                Ok(None)
-            } else {
-                let bytes = value.expect_string()?;
-                Ok(Some(bytes.clone()))
-            }
-        } else {
-            Ok(None)
-        }
+        self.read_live(key, |stored| Ok(stored.expect_string()?.to_vec()))
+            .await
     }
 
-    /// Set a key to a value. Overwrites any existing value regardless of type.
+    /// Sets `key` to `value`, overwriting any existing entry and clearing its TTL.
     pub async fn set(&self, key: String, value: Vec<u8>) {
         let stored = StoredValue::new(DataType::String(value));
         self.data.write().await.insert(key, stored);
     }
 
-    /// Set a key with expiration (in seconds). Overwrites any existing value.
-    pub async fn set_ex(&self, key: String, value: Vec<u8>, seconds: u64) {
+    /// Sets `key` to `value` with a TTL of `seconds`, overwriting any existing entry.
+    /// Returns `Err` if `seconds` overflows `Instant`.
+    pub async fn set_ex(&self, key: String, value: Vec<u8>, seconds: u64) -> Result<(), String> {
         let stored =
-            StoredValue::with_expiry(DataType::String(value), Duration::from_secs(seconds));
+            StoredValue::with_expiry(DataType::String(value), Duration::from_secs(seconds))?;
         self.data.write().await.insert(key, stored);
+        Ok(())
     }
 
-    /// Set a key only if it doesn't exist. Returns true if set, false if key already exists.
-    /// Works regardless of existing value type (checks existence only).
+    /// Sets `key` to `value` only if it does not exist or is expired.
+    /// Returns `true` if set, `false` if a live key already exists (any type).
     pub async fn set_nx(&self, key: String, value: Vec<u8>) -> bool {
         let mut write_guard = self.data.write().await;
 
@@ -50,8 +41,7 @@ impl Store {
         true
     }
 
-    /// Delete one or more keys. Returns the number of keys deleted.
-    /// Works on any value type.
+    /// Deletes `keys` of any type and returns the count of removed entries.
     pub async fn del(&self, keys: &[String]) -> i64 {
         let mut write_guard = self.data.write().await;
         let mut deleted = 0;
@@ -63,49 +53,67 @@ impl Store {
         deleted
     }
 
-    /// Increment value by 1. Returns the new value or error if not an integer.
+    /// Increments the integer stored at `key` by `1` and returns the new value.
     pub async fn incr(&self, key: &str) -> Result<i64, String> {
         self.incr_by(key, 1).await
     }
 
-    /// Decrement value by 1. Returns the new value or error if not an integer.
+    /// Decrements the integer stored at `key` by `1` and returns the new value.
     pub async fn decr(&self, key: &str) -> Result<i64, String> {
         self.incr_by(key, -1).await
     }
 
-    /// Increment value by a specific amount. Returns the new value or error.
-    /// Returns WRONGTYPE error if key holds a non-string value.
+    /// Increments the integer at `key` by `delta`, preserving any existing TTL.
+    /// Returns an error on WRONGTYPE, non-integer values, or 64-bit overflow.
     pub async fn incr_by(&self, key: &str, delta: i64) -> Result<i64, String> {
+        self.apply_delta(key, i128::from(delta)).await
+    }
+
+    /// Decrements the integer at `key` by `delta`, preserving any existing TTL.
+    /// Returns an error on WRONGTYPE, non-integer values, or 64-bit overflow.
+    pub async fn decr_by(&self, key: &str, delta: i64) -> Result<i64, String> {
+        self.apply_delta(key, -i128::from(delta)).await
+    }
+
+    /// Applies a signed `i128` delta so negating `i64::MIN` cannot overflow before checking bounds.
+    async fn apply_delta(&self, key: &str, delta: i128) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
 
-        let current = if let Some(value) = write_guard.get(key) {
+        let (current, expiration): (i64, Option<Instant>) = if let Some(value) =
+            write_guard.get(key)
+        {
             if value.is_expired() {
-                0
+                (0, None)
             } else {
                 let bytes = value.expect_string()?;
-                let s = String::from_utf8(bytes.clone())
+                let s = std::str::from_utf8(bytes)
                     .map_err(|_| "ERR value is not an integer or out of range".to_string())?;
-                s.parse::<i64>()
-                    .map_err(|_| "ERR value is not an integer or out of range".to_string())?
+                (
+                    s.parse::<i64>()
+                        .map_err(|_| "ERR value is not an integer or out of range".to_string())?,
+                    value.expires_at,
+                )
             }
         } else {
-            0
+            (0, None)
         };
 
-        let new_value = current
-            .checked_add(delta)
-            .ok_or_else(|| "ERR increment or decrement would overflow".to_string())?;
+        let new_value = i64::try_from(i128::from(current) + delta)
+            .map_err(|_| "ERR increment or decrement would overflow".to_string())?;
 
         write_guard.insert(
             key.to_string(),
-            StoredValue::new(DataType::String(new_value.to_string().into_bytes())),
+            StoredValue {
+                data: DataType::String(new_value.to_string().into_bytes()),
+                expires_at: expiration,
+            },
         );
 
         Ok(new_value)
     }
 
-    /// Get multiple keys at once.
-    /// Returns WRONGTYPE error if any key holds a non-string value.
+    /// Returns values for `keys` in order, yielding `None` for missing or expired entries.
+    /// Returns a WRONGTYPE error if any live key holds a non-string value.
     pub async fn mget(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
         let read_guard = self.data.read().await;
         let mut results = Vec::with_capacity(keys.len());
@@ -118,13 +126,14 @@ impl Store {
                     results.push(None);
                 } else {
                     let bytes = value.expect_string()?;
-                    results.push(Some(bytes.clone()));
+                    results.push(Some(bytes.to_vec()));
                 }
             } else {
                 results.push(None);
             }
         }
 
+        // Release the read lock before taking the write lock to delete expired keys.
         drop(read_guard);
 
         if !expired_keys.is_empty() {
@@ -137,7 +146,7 @@ impl Store {
         Ok(results)
     }
 
-    /// Set multiple keys at once. Overwrites any existing values.
+    /// Sets multiple key-value pairs, overwriting any existing entries and clearing TTLs.
     pub async fn mset(&self, pairs: Vec<(String, Vec<u8>)>) {
         let mut write_guard = self.data.write().await;
         for (key, value) in pairs {
@@ -248,7 +257,10 @@ mod tests {
     async fn test_set_ex_expiry() {
         let store = Store::new();
 
-        store.set_ex("key".to_string(), b"value".to_vec(), 1).await;
+        store
+            .set_ex("key".to_string(), b"value".to_vec(), 1)
+            .await
+            .unwrap();
         assert_eq!(store.get("key").await, Ok(Some(b"value".to_vec())));
 
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -270,5 +282,69 @@ mod tests {
         let result = store.get("mylist").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("WRONGTYPE"));
+    }
+
+    #[tokio::test]
+    async fn test_incr_by_preserves_ttl_on_live_key() {
+        let store = Store::new();
+        store
+            .set_ex("counter".to_string(), b"10".to_vec(), 30)
+            .await
+            .unwrap();
+
+        assert_eq!(store.incr_by("counter", 5).await, Ok(15));
+        let ttl = store.ttl("counter").await;
+        assert!((28..=30).contains(&ttl));
+    }
+
+    #[tokio::test]
+    async fn test_incr_by_clears_ttl_on_expired_key() {
+        use super::super::value::{DataType, StoredValue};
+        use std::time::Duration;
+
+        let store = Store::new();
+        store.data.write().await.insert(
+            "counter".to_string(),
+            StoredValue::with_expiry(DataType::String(b"10".to_vec()), Duration::from_millis(1))
+                .unwrap(),
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        assert_eq!(store.incr_by("counter", 5).await, Ok(5));
+        assert_eq!(store.ttl("counter").await, -1);
+    }
+
+    #[tokio::test]
+    async fn test_set_ex_overflow_returns_error() {
+        let store = Store::new();
+        let result = store
+            .set_ex("key".to_string(), b"value".to_vec(), i64::MAX as u64)
+            .await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_decr_by_min_overflow_on_zero_and_missing() {
+        let store = Store::new();
+
+        let missing = store.decr_by("missing", i64::MIN).await;
+        assert_eq!(
+            missing,
+            Err("ERR increment or decrement would overflow".to_string())
+        );
+
+        store.set("zero".to_string(), b"0".to_vec()).await;
+        let zero = store.decr_by("zero", i64::MIN).await;
+        assert_eq!(
+            zero,
+            Err("ERR increment or decrement would overflow".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn test_decr_by_min_on_minus_one_returns_max() {
+        let store = Store::new();
+        store.set("counter".to_string(), b"-1".to_vec()).await;
+        assert_eq!(store.decr_by("counter", i64::MIN).await, Ok(i64::MAX));
     }
 }

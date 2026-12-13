@@ -1,55 +1,14 @@
 use std::collections::VecDeque;
 
-use super::Store;
-use super::value::{DataType, StoredValue};
-
-/// Normalize a Redis-style index range to bounded usize values.
-/// Returns None if the normalized range is empty or the list is empty.
-/// Negative indices count from the end: -1 = last, -2 = second-to-last.
-/// Out-of-bounds start is clamped to 0, out-of-bounds stop is clamped to len-1.
-fn normalize_range(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
-    if len == 0 {
-        return None;
-    }
-
-    let len = len as i64;
-
-    let start = if start < 0 {
-        (len + start).max(0)
-    } else {
-        start
-    };
-
-    let stop = if stop < 0 {
-        (len + stop).max(0)
-    } else {
-        stop.min(len - 1)
-    };
-
-    if start > stop || start >= len {
-        return None;
-    }
-
-    Some((start as usize, stop as usize))
-}
+use super::value::DataType;
+use super::{Store, get_live_mut, get_or_insert_live, normalize_range};
 
 impl Store {
-    /// Push elements to the head of a list. Creates the list if it doesn't exist.
-    /// Returns the new length of the list or WRONGTYPE error.
+    /// Prepends `elements` to the list at `key`, creating it if missing or expired.
+    /// Returns the new list length, or a WRONGTYPE error.
     pub async fn lpush(&self, key: String, elements: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
-
-        // If key exists but is expired, remove it first
-        if let Some(existing) = write_guard.get(&key)
-            && existing.is_expired()
-        {
-            write_guard.remove(&key);
-        }
-
-        let stored = write_guard
-            .entry(key)
-            .or_insert_with(|| StoredValue::new(DataType::List(VecDeque::new())));
-
+        let stored = get_or_insert_live(&mut write_guard, key, || DataType::List(VecDeque::new()));
         let list = stored.expect_list_mut()?;
 
         for elem in elements {
@@ -59,21 +18,11 @@ impl Store {
         Ok(list.len() as i64)
     }
 
-    /// Push elements to the tail of a list. Creates the list if it doesn't exist.
-    /// Returns the new length of the list or WRONGTYPE error.
+    /// Appends `elements` to the list at `key`, creating it if missing or expired.
+    /// Returns the new list length, or a WRONGTYPE error.
     pub async fn rpush(&self, key: String, elements: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
-
-        if let Some(existing) = write_guard.get(&key)
-            && existing.is_expired()
-        {
-            write_guard.remove(&key);
-        }
-
-        let stored = write_guard
-            .entry(key)
-            .or_insert_with(|| StoredValue::new(DataType::List(VecDeque::new())));
-
+        let stored = get_or_insert_live(&mut write_guard, key, || DataType::List(VecDeque::new()));
         let list = stored.expect_list_mut()?;
 
         for elem in elements {
@@ -83,101 +32,64 @@ impl Store {
         Ok(list.len() as i64)
     }
 
-    /// Remove and return the first element from a list.
-    /// Returns None if the key doesn't exist. Auto-deletes empty lists.
+    /// Removes and returns the first element, deleting `key` if the list becomes empty.
     pub async fn lpop(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let mut write_guard = self.data.write().await;
+        let Some(stored) = get_live_mut(&mut write_guard, key) else {
+            return Ok(None);
+        };
 
-        if let Some(stored) = write_guard.get_mut(key) {
-            if stored.is_expired() {
-                write_guard.remove(key);
-                return Ok(None);
-            }
-
-            let list = stored.expect_list_mut()?;
-            let result = list.pop_front();
-
-            if list.is_empty() {
-                write_guard.remove(key);
-            }
-
-            Ok(result)
-        } else {
-            Ok(None)
+        let list = stored.expect_list_mut()?;
+        let result = list.pop_front();
+        if list.is_empty() {
+            write_guard.remove(key);
         }
+
+        Ok(result)
     }
 
-    /// Remove and return the last element from a list.
-    /// Returns None if the key doesn't exist. Auto-deletes empty lists.
+    /// Removes and returns the last element, deleting `key` if the list becomes empty.
     pub async fn rpop(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         let mut write_guard = self.data.write().await;
+        let Some(stored) = get_live_mut(&mut write_guard, key) else {
+            return Ok(None);
+        };
 
-        if let Some(stored) = write_guard.get_mut(key) {
-            if stored.is_expired() {
-                write_guard.remove(key);
-                return Ok(None);
-            }
-
-            let list = stored.expect_list_mut()?;
-            let result = list.pop_back();
-
-            if list.is_empty() {
-                write_guard.remove(key);
-            }
-
-            Ok(result)
-        } else {
-            Ok(None)
+        let list = stored.expect_list_mut()?;
+        let result = list.pop_back();
+        if list.is_empty() {
+            write_guard.remove(key);
         }
+
+        Ok(result)
     }
 
-    /// Get a range of elements from a list. Supports negative indices.
-    /// Returns empty vec for non-existent keys or empty ranges.
+    /// Returns list elements in the inclusive index range `start..=stop` (supports negative indices).
     pub async fn lrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<Vec<u8>>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(Vec::new());
-            }
-
-            let list = stored.expect_list()?;
-
-            match normalize_range(start, stop, list.len()) {
-                Some((start, stop)) => {
-                    let result = list
+        let items = self
+            .read_live(key, |stored| {
+                let list = stored.expect_list()?;
+                Ok(match normalize_range(start, stop, list.len()) {
+                    Some((start, stop)) => list
                         .iter()
                         .skip(start)
                         .take(stop - start + 1)
                         .cloned()
-                        .collect();
-                    Ok(result)
-                }
-                None => Ok(Vec::new()),
-            }
-        } else {
-            Ok(Vec::new())
-        }
+                        .collect(),
+                    None => Vec::new(),
+                })
+            })
+            .await?;
+
+        Ok(items.unwrap_or_default())
     }
 
-    /// Get the length of a list. Returns 0 for non-existent keys.
+    /// Returns the length of the list at `key`, or `0` if missing.
     pub async fn llen(&self, key: &str) -> Result<i64, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(0);
-            }
-
-            let list = stored.expect_list()?;
-            Ok(list.len() as i64)
-        } else {
-            Ok(0)
-        }
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_list()?.len() as i64))
+            .await?
+            .unwrap_or(0))
     }
 }
 
@@ -414,5 +326,12 @@ mod tests {
         // KEYS should not return it
         let keys = store.keys("list").await;
         assert!(keys.is_empty());
+    }
+
+    #[test]
+    fn test_normalize_range_negative_stop_before_start() {
+        assert_eq!(super::super::normalize_range(0, -5, 3), None);
+        assert_eq!(super::super::normalize_range(-10, -5, 3), None);
+        assert_eq!(super::super::normalize_range(-10, -2, 3), Some((0, 1)));
     }
 }
