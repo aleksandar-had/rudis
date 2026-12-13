@@ -1,5 +1,4 @@
 use anyhow::{Result, anyhow};
-use bytes::{Buf, BytesMut};
 
 /// Maximum length for an inline command line (64KB, matching Redis)
 const MAX_INLINE_SIZE: usize = 64 * 1024;
@@ -46,7 +45,7 @@ impl RespValue {
     ///
     /// This also handles inline commands (plain text commands like "PING\r\n")
     /// which are converted to RESP arrays for uniform command processing.
-    pub fn parse(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+    pub fn parse(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
         if buffer.is_empty() {
             return Ok(None);
         }
@@ -69,7 +68,7 @@ fn find_crlf(buffer: &[u8]) -> Option<usize> {
 
 /// Parse an inline command (plain text like "PING\r\n" or "SET foo bar\r\n")
 /// Converts it to a RESP array for uniform command processing
-fn parse_inline_command(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_inline_command(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     if let Some(pos) = find_crlf(buffer) {
         // Reject oversized inline commands
         if pos > MAX_INLINE_SIZE {
@@ -106,32 +105,32 @@ fn parse_inline_command(buffer: &mut BytesMut) -> Result<Option<(RespValue, usiz
     }
 }
 
-fn parse_simple_string(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_simple_string(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
-        let s = String::from_utf8(line.to_vec())?;
+        let s = std::str::from_utf8(line)?;
         let consumed = pos + 3; // +1 for type byte, +2 for \r\n
-        Ok(Some((RespValue::SimpleString(s), consumed)))
+        Ok(Some((RespValue::SimpleString(s.to_string()), consumed)))
     } else {
         Ok(None) // Need more data
     }
 }
 
-fn parse_error(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_error(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
-        let s = String::from_utf8(line.to_vec())?;
+        let s = std::str::from_utf8(line)?;
         let consumed = pos + 3;
-        Ok(Some((RespValue::Error(s), consumed)))
+        Ok(Some((RespValue::Error(s.to_string()), consumed)))
     } else {
         Ok(None)
     }
 }
 
-fn parse_integer(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_integer(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
-        let s = String::from_utf8(line.to_vec())?;
+        let s = std::str::from_utf8(line)?;
         let num = s.parse::<i64>()?;
         let consumed = pos + 3;
         Ok(Some((RespValue::Integer(num), consumed)))
@@ -140,11 +139,11 @@ fn parse_integer(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
     }
 }
 
-fn parse_bulk_string(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_bulk_string(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     // First, parse the length
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
-        let len_str = String::from_utf8(line.to_vec())?;
+        let len_str = std::str::from_utf8(line)?;
         let len = len_str.parse::<i64>()?;
 
         if len == -1 {
@@ -152,14 +151,26 @@ fn parse_bulk_string(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>
             return Ok(Some((RespValue::BulkString(None), pos + 3)));
         }
 
-        let len = len as usize;
-        let total_needed = pos + 3 + len + 2; // type + length + \r\n + data + \r\n
+        if len < -1 {
+            // Invalid bulk string
+            return Err(anyhow!("ERR negative bulk string len"));
+        }
+
+        let len = usize::try_from(len)?;
+        // type + length + \r\n + data + \r\n
+        let total_needed = len
+            .checked_add(pos + 3 + 2)
+            .ok_or_else(|| anyhow!("ERR bulk string length overflow"))?;
 
         if buffer.len() < total_needed {
             return Ok(None); // Need more data
         }
 
         let data_start = pos + 3;
+        if &buffer[data_start + len..total_needed] != b"\r\n" {
+            return Err(anyhow!("ERR invalid trailing byte - not \\r\\n")); // Final bytes aren't \r\n
+        }
+
         let data = buffer[data_start..data_start + len].to_vec();
         Ok(Some((RespValue::BulkString(Some(data)), total_needed)))
     } else {
@@ -167,11 +178,11 @@ fn parse_bulk_string(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>
     }
 }
 
-fn parse_array(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
+fn parse_array(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
     // First, parse the array length
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
-        let len_str = String::from_utf8(line.to_vec())?;
+        let len_str = std::str::from_utf8(line)?;
         let len = len_str.parse::<i64>()?;
 
         if len == -1 {
@@ -179,17 +190,18 @@ fn parse_array(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
             return Ok(Some((RespValue::Array(None), pos + 3)));
         }
 
+        if len < -1 {
+            // Invalid negative array
+            return Err(anyhow!("ERR negative array len"));
+        }
+
         let mut consumed = pos + 3;
         let mut elements = Vec::new();
-        let mut temp_buffer = buffer.clone();
-        temp_buffer.advance(consumed);
-
         for _ in 0..len {
-            match RespValue::parse(&mut temp_buffer)? {
+            match RespValue::parse(&buffer[consumed..])? {
                 Some((value, bytes)) => {
                     elements.push(value);
                     consumed += bytes;
-                    temp_buffer.advance(bytes);
                 }
                 None => return Ok(None), // Need more data
             }
@@ -204,76 +216,77 @@ fn parse_array(buffer: &mut BytesMut) -> Result<Option<(RespValue, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::BytesMut;
 
     // Parsing tests
     #[test]
     fn parse_simple_string() {
-        let mut buffer = BytesMut::from("+OK\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("+OK\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::SimpleString("OK".to_string()));
         assert_eq!(result.1, 5);
     }
 
     #[test]
     fn parse_empty_simple_string() {
-        let mut buffer = BytesMut::from("+\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("+\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::SimpleString("".to_string()));
     }
 
     #[test]
     fn parse_error() {
-        let mut buffer = BytesMut::from("-Error message\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("-Error message\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Error("Error message".to_string()));
     }
 
     #[test]
     fn parse_integer_positive() {
-        let mut buffer = BytesMut::from(":1000\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(":1000\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Integer(1000));
     }
 
     #[test]
     fn parse_integer_negative() {
-        let mut buffer = BytesMut::from(":-42\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(":-42\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Integer(-42));
     }
 
     #[test]
     fn parse_integer_zero() {
-        let mut buffer = BytesMut::from(":0\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(":0\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Integer(0));
     }
 
     #[test]
     fn parse_bulk_string() {
-        let mut buffer = BytesMut::from("$6\r\nfoobar\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("$6\r\nfoobar\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::BulkString(Some(b"foobar".to_vec())));
     }
 
     #[test]
     fn parse_empty_bulk_string() {
-        let mut buffer = BytesMut::from("$0\r\n\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("$0\r\n\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::BulkString(Some(Vec::new())));
     }
 
     #[test]
     fn parse_null_bulk_string() {
-        let mut buffer = BytesMut::from("$-1\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("$-1\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::BulkString(None));
     }
 
     #[test]
     fn parse_bulk_string_with_binary_data() {
-        let mut buffer = BytesMut::from("$5\r\n\0\r\n\x01\x02\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("$5\r\n\0\r\n\x01\x02\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::BulkString(Some(vec![0, b'\r', b'\n', 1, 2]))
@@ -282,8 +295,8 @@ mod tests {
 
     #[test]
     fn parse_array() {
-        let mut buffer = BytesMut::from("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -295,22 +308,22 @@ mod tests {
 
     #[test]
     fn parse_empty_array() {
-        let mut buffer = BytesMut::from("*0\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("*0\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Array(Some(Vec::new())));
     }
 
     #[test]
     fn parse_null_array() {
-        let mut buffer = BytesMut::from("*-1\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("*-1\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Array(None));
     }
 
     #[test]
     fn parse_nested_array() {
-        let mut buffer = BytesMut::from("*2\r\n*2\r\n:1\r\n:2\r\n*1\r\n+OK\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("*2\r\n*2\r\n:1\r\n:2\r\n*1\r\n+OK\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -322,8 +335,8 @@ mod tests {
 
     #[test]
     fn parse_mixed_type_array() {
-        let mut buffer = BytesMut::from("*3\r\n:1\r\n+OK\r\n$3\r\nfoo\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("*3\r\n:1\r\n+OK\r\n$3\r\nfoo\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -336,30 +349,30 @@ mod tests {
 
     #[test]
     fn parse_incomplete_simple_string_returns_none() {
-        let mut buffer = BytesMut::from("+OK");
-        let result = RespValue::parse(&mut buffer).unwrap();
+        let buffer = BytesMut::from("+OK");
+        let result = RespValue::parse(&buffer).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn parse_incomplete_bulk_string_returns_none() {
-        let mut buffer = BytesMut::from("$6\r\nfoo");
-        let result = RespValue::parse(&mut buffer).unwrap();
+        let buffer = BytesMut::from("$6\r\nfoo");
+        let result = RespValue::parse(&buffer).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn parse_incomplete_array_returns_none() {
-        let mut buffer = BytesMut::from("*2\r\n$3\r\nfoo\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap();
+        let buffer = BytesMut::from("*2\r\n$3\r\nfoo\r\n");
+        let result = RespValue::parse(&buffer).unwrap();
         assert!(result.is_none());
     }
 
     // Inline command parsing tests
     #[test]
     fn parse_inline_ping() {
-        let mut buffer = BytesMut::from("PING\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("PING\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![RespValue::BulkString(Some(b"PING".to_vec())),]))
@@ -369,8 +382,8 @@ mod tests {
 
     #[test]
     fn parse_inline_set_command() {
-        let mut buffer = BytesMut::from("SET foo bar\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("SET foo bar\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -383,8 +396,8 @@ mod tests {
 
     #[test]
     fn parse_inline_with_extra_spaces() {
-        let mut buffer = BytesMut::from("SET  foo   bar\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("SET  foo   bar\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -397,22 +410,22 @@ mod tests {
 
     #[test]
     fn parse_inline_empty_line() {
-        let mut buffer = BytesMut::from("\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Array(Some(Vec::new())));
     }
 
     #[test]
     fn parse_inline_incomplete_returns_none() {
-        let mut buffer = BytesMut::from("PING");
-        let result = RespValue::parse(&mut buffer).unwrap();
+        let buffer = BytesMut::from("PING");
+        let result = RespValue::parse(&buffer).unwrap();
         assert!(result.is_none());
     }
 
     #[test]
     fn parse_inline_with_tabs() {
-        let mut buffer = BytesMut::from("SET\tfoo\tbar\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("SET\tfoo\tbar\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -427,8 +440,8 @@ mod tests {
     fn parse_inline_unknown_command() {
         // Unknown commands should still parse successfully at the RESP level
         // Command validation happens in command.rs
-        let mut buffer = BytesMut::from("NOTACOMMAND arg1 arg2\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("NOTACOMMAND arg1 arg2\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -442,8 +455,8 @@ mod tests {
     #[test]
     fn parse_inline_random_garbage() {
         // Random text is parsed as an inline command
-        let mut buffer = BytesMut::from("asdf1234!@#$\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("asdf1234!@#$\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![RespValue::BulkString(Some(
@@ -454,15 +467,15 @@ mod tests {
 
     #[test]
     fn parse_inline_only_whitespace() {
-        let mut buffer = BytesMut::from("   \t  \r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("   \t  \r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(result.0, RespValue::Array(Some(Vec::new())));
     }
 
     #[test]
     fn parse_inline_special_characters() {
-        let mut buffer = BytesMut::from("GET key:with:colons\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("GET key:with:colons\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -475,8 +488,8 @@ mod tests {
     #[test]
     fn parse_inline_numeric_command() {
         // Numbers as commands should parse (validation happens later)
-        let mut buffer = BytesMut::from("12345 arg\r\n");
-        let result = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from("12345 arg\r\n");
+        let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(
             result.0,
             RespValue::Array(Some(vec![
@@ -491,8 +504,8 @@ mod tests {
         // Create a line larger than MAX_INLINE_SIZE (64KB)
         let large_line = "A".repeat(65 * 1024);
         let input = format!("{}\r\n", large_line);
-        let mut buffer = BytesMut::from(input.as_str());
-        let result = RespValue::parse(&mut buffer);
+        let buffer = BytesMut::from(input.as_str());
+        let result = RespValue::parse(&buffer);
         assert!(result.is_err());
         assert!(
             result
@@ -506,8 +519,8 @@ mod tests {
     fn parse_inline_oversized_without_crlf_returns_error() {
         // Buffer larger than MAX_INLINE_SIZE without CRLF (slowloris protection)
         let large_data = "A".repeat(65 * 1024);
-        let mut buffer = BytesMut::from(large_data.as_str());
-        let result = RespValue::parse(&mut buffer);
+        let buffer = BytesMut::from(large_data.as_str());
+        let result = RespValue::parse(&buffer);
         assert!(result.is_err());
         assert!(
             result
@@ -522,22 +535,22 @@ mod tests {
         // Exactly at the limit should work
         let line = "A".repeat(64 * 1024);
         let input = format!("{}\r\n", line);
-        let mut buffer = BytesMut::from(input.as_str());
-        let result = RespValue::parse(&mut buffer);
+        let buffer = BytesMut::from(input.as_str());
+        let result = RespValue::parse(&buffer);
         assert!(result.is_ok());
     }
 
     #[test]
     fn parse_invalid_integer_returns_error() {
-        let mut buffer = BytesMut::from(":notanumber\r\n");
-        let result = RespValue::parse(&mut buffer);
+        let buffer = BytesMut::from(":notanumber\r\n");
+        let result = RespValue::parse(&buffer);
         assert!(result.is_err());
     }
 
     #[test]
     fn parse_empty_buffer_returns_none() {
-        let mut buffer = BytesMut::new();
-        let result = RespValue::parse(&mut buffer).unwrap();
+        let buffer = BytesMut::new();
+        let result = RespValue::parse(&buffer).unwrap();
         assert!(result.is_none());
     }
 
@@ -592,8 +605,8 @@ mod tests {
     fn roundtrip_simple_string() {
         let original = RespValue::SimpleString("PONG".to_string());
         let serialized = original.serialize();
-        let mut buffer = BytesMut::from(&serialized[..]);
-        let (parsed, _) = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(&serialized[..]);
+        let (parsed, _) = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(original, parsed);
     }
 
@@ -601,8 +614,8 @@ mod tests {
     fn roundtrip_bulk_string() {
         let original = RespValue::BulkString(Some(b"hello world".to_vec()));
         let serialized = original.serialize();
-        let mut buffer = BytesMut::from(&serialized[..]);
-        let (parsed, _) = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(&serialized[..]);
+        let (parsed, _) = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(original, parsed);
     }
 
@@ -614,8 +627,44 @@ mod tests {
             RespValue::BulkString(Some(b"test".to_vec())),
         ]));
         let serialized = original.serialize();
-        let mut buffer = BytesMut::from(&serialized[..]);
-        let (parsed, _) = RespValue::parse(&mut buffer).unwrap().unwrap();
+        let buffer = BytesMut::from(&serialized[..]);
+        let (parsed, _) = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(original, parsed);
+    }
+
+    #[test]
+    fn parse_invalid_negative_bulk_length_returns_error() {
+        assert!(RespValue::parse(b"$-2\r\n").is_err());
+        assert!(RespValue::parse(b"$-5\r\n").is_err());
+    }
+
+    #[test]
+    fn parse_invalid_negative_array_length_returns_error() {
+        assert!(RespValue::parse(b"*-2\r\n").is_err());
+        assert!(RespValue::parse(b"*-5\r\n").is_err());
+    }
+
+    #[test]
+    fn parse_bulk_string_invalid_trailing_crlf_returns_error() {
+        assert!(RespValue::parse(b"$3\r\nfooxx").is_err());
+        assert!(RespValue::parse(b"$3\r\nfoo\rx").is_err());
+    }
+
+    #[test]
+    fn parse_incomplete_bulk_string_terminator_returns_none() {
+        assert_eq!(RespValue::parse(b"$3\r\nfoo").unwrap(), None);
+        assert_eq!(RespValue::parse(b"$3\r\nfoo\r").unwrap(), None);
+    }
+
+    #[test]
+    fn parse_huge_bulk_length_does_not_succeed_or_panic() {
+        let res = RespValue::parse(b"$9223372036854775807\r\n");
+        assert!(!matches!(res, Ok(Some(_))));
+    }
+
+    #[test]
+    fn parse_invalid_bulk_and_array_lengths_return_error() {
+        assert!(RespValue::parse(b"$abc\r\n").is_err());
+        assert!(RespValue::parse(b"*abc\r\n").is_err());
     }
 }

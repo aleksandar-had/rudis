@@ -62,7 +62,7 @@ async fn handle_connection(mut socket: TcpStream, store: Store) -> Result<()> {
 
         // Try to parse RESP values from the buffer
         while !buffer.is_empty() {
-            match RespValue::parse(&mut buffer)? {
+            match RespValue::parse(&buffer)? {
                 Some((value, consumed)) => {
                     // We got a complete RESP value
                     let response = match Command::from_resp(value) {
