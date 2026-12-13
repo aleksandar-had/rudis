@@ -1,59 +1,35 @@
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 
 use super::Command;
-use super::parse::{extract_bulk_bytes, extract_bulk_string, extract_integer};
+use super::parse::{parse_key_and_many_bytes, parse_key_and_range, parse_key_only};
 use crate::resp::RespValue;
 
+/// Parses `LPUSH key element [element ...]`.
 pub fn parse_lpush(args: &[RespValue]) -> Result<Command> {
-    if args.len() < 2 {
-        return Err(anyhow!("ERR wrong number of arguments for 'lpush' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let elements: Result<Vec<Vec<u8>>> = args[1..].iter().map(extract_bulk_bytes).collect();
-    Ok(Command::LPush(key, elements?))
+    parse_key_and_many_bytes(args, "lpush", Command::LPush)
 }
 
+/// Parses `RPUSH key element [element ...]`.
 pub fn parse_rpush(args: &[RespValue]) -> Result<Command> {
-    if args.len() < 2 {
-        return Err(anyhow!("ERR wrong number of arguments for 'rpush' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let elements: Result<Vec<Vec<u8>>> = args[1..].iter().map(extract_bulk_bytes).collect();
-    Ok(Command::RPush(key, elements?))
+    parse_key_and_many_bytes(args, "rpush", Command::RPush)
 }
 
+/// Parses `LPOP key`.
 pub fn parse_lpop(args: &[RespValue]) -> Result<Command> {
-    if args.len() != 1 {
-        return Err(anyhow!("ERR wrong number of arguments for 'lpop' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    Ok(Command::LPop(key))
+    parse_key_only(args, "lpop", Command::LPop)
 }
 
+/// Parses `RPOP key`.
 pub fn parse_rpop(args: &[RespValue]) -> Result<Command> {
-    if args.len() != 1 {
-        return Err(anyhow!("ERR wrong number of arguments for 'rpop' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    Ok(Command::RPop(key))
+    parse_key_only(args, "rpop", Command::RPop)
 }
 
+/// Parses `LRANGE key start stop`.
 pub fn parse_lrange(args: &[RespValue]) -> Result<Command> {
-    if args.len() != 3 {
-        return Err(anyhow!(
-            "ERR wrong number of arguments for 'lrange' command"
-        ));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let start = extract_integer(&args[1])?;
-    let stop = extract_integer(&args[2])?;
-    Ok(Command::LRange(key, start, stop))
+    parse_key_and_range(args, "lrange", Command::LRange)
 }
 
+/// Parses `LLEN key`.
 pub fn parse_llen(args: &[RespValue]) -> Result<Command> {
-    if args.len() != 1 {
-        return Err(anyhow!("ERR wrong number of arguments for 'llen' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    Ok(Command::LLen(key))
+    parse_key_only(args, "llen", Command::LLen)
 }

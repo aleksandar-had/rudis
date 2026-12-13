@@ -1,14 +1,19 @@
-use super::parse::{extract_bulk_bytes, extract_bulk_string, extract_float, extract_integer};
-use crate::{command::Command, resp::RespValue};
 use anyhow::{Result, anyhow};
 
+use super::parse::{
+    extract_bulk_bytes, extract_bulk_string, extract_float, parse_key_and_bytes,
+    parse_key_and_many_bytes, parse_key_and_range, parse_key_only,
+};
+use crate::{command::Command, resp::RespValue};
+
+/// Parses `ZADD key score member [score member ...]`.
 pub fn parse_zadd(args: &[RespValue]) -> Result<Command> {
-    // args = [key, score, member, ...] — total must be odd (key + even field-value pairs)
+    // args = [key, score, member, ...] — total must be odd (key + even score-member pairs)
     if args.len() < 3 || args.len().is_multiple_of(2) {
         return Err(anyhow!("ERR wrong number of arguments for 'zadd' command"));
     }
     let key = extract_bulk_string(&args[0])?;
-    let mut pairs = Vec::new();
+    let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
     for chunk in args[1..].chunks(2) {
         let score = extract_float(&chunk[0])?;
         let member = extract_bulk_bytes(&chunk[1])?;
@@ -17,59 +22,29 @@ pub fn parse_zadd(args: &[RespValue]) -> Result<Command> {
     Ok(Command::ZAdd(key, pairs))
 }
 
+/// Parses `ZREM key member [member ...]`.
 pub fn parse_zrem(args: &[RespValue]) -> Result<Command> {
-    // args = [key, member, ...]
-    if args.len() < 2 {
-        return Err(anyhow!("ERR wrong number of arguments for 'zrem' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let members: Result<Vec<Vec<u8>>> = args[1..].iter().map(extract_bulk_bytes).collect();
-    Ok(Command::ZRem(key, members?))
+    parse_key_and_many_bytes(args, "zrem", Command::ZRem)
 }
 
+/// Parses `ZCARD key`.
 pub fn parse_zcard(args: &[RespValue]) -> Result<Command> {
-    // args = [key]
-    if args.len() != 1 {
-        return Err(anyhow!("ERR wrong number of arguments for 'zcard' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-
-    Ok(Command::ZCard(key))
+    parse_key_only(args, "zcard", Command::ZCard)
 }
+
+/// Parses `ZRANGE key start stop`.
 pub fn parse_zrange(args: &[RespValue]) -> Result<Command> {
-    // args = [key, start, stop]
-    if args.len() != 3 {
-        return Err(anyhow!(
-            "ERR wrong number of arguments for 'zrange' command"
-        ));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let start = extract_integer(&args[1])?;
-    let stop = extract_integer(&args[2])?;
-
-    Ok(Command::ZRange(key, start, stop))
+    parse_key_and_range(args, "zrange", Command::ZRange)
 }
+
+/// Parses `ZRANK key member`.
 pub fn parse_zrank(args: &[RespValue]) -> Result<Command> {
-    // args = [key, member]
-    if args.len() != 2 {
-        return Err(anyhow!("ERR wrong number of arguments for 'zrank' command"));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let member = extract_bulk_bytes(&args[1])?;
-
-    Ok(Command::ZRank(key, member))
+    parse_key_and_bytes(args, "zrank", Command::ZRank)
 }
-pub fn parse_zscore(args: &[RespValue]) -> Result<Command> {
-    // args = [key, member]
-    if args.len() != 2 {
-        return Err(anyhow!(
-            "ERR wrong number of arguments for 'zscore' command"
-        ));
-    }
-    let key = extract_bulk_string(&args[0])?;
-    let member = extract_bulk_bytes(&args[1])?;
 
-    Ok(Command::ZScore(key, member))
+/// Parses `ZSCORE key member`.
+pub fn parse_zscore(args: &[RespValue]) -> Result<Command> {
+    parse_key_and_bytes(args, "zscore", Command::ZScore)
 }
 
 #[cfg(test)]
