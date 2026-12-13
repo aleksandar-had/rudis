@@ -16,6 +16,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::RwLock;
 
+use value::DataType;
+
 /// Thread-safe key-value store
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -88,6 +90,77 @@ impl Store {
             }
         }
     }
+
+    /// Reads a live (non-expired) value under a read lock, lazily deleting it if expired.
+    pub(super) async fn read_live<T>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&StoredValue) -> Result<T, String>,
+    ) -> Result<Option<T>, String> {
+        let read_guard = self.data.read().await;
+        let Some(stored) = read_guard.get(key) else {
+            return Ok(None);
+        };
+
+        if stored.is_expired() {
+            drop(read_guard);
+            self.data.write().await.remove(key);
+            return Ok(None);
+        }
+
+        f(stored).map(Some)
+    }
+}
+
+/// Returns a mutable reference to `key` if it exists and is not expired,
+/// removing it first if expired.
+pub(super) fn get_live_mut<'a>(
+    map: &'a mut HashMap<String, StoredValue>,
+    key: &str,
+) -> Option<&'a mut StoredValue> {
+    if map.get(key).is_some_and(|v| v.is_expired()) {
+        map.remove(key);
+        return None;
+    }
+    map.get_mut(key)
+}
+
+/// Returns a mutable reference to `key`, inserting `init()` if missing or expired.
+pub(super) fn get_or_insert_live(
+    map: &mut HashMap<String, StoredValue>,
+    key: String,
+    init: impl FnOnce() -> DataType,
+) -> &mut StoredValue {
+    if map.get(&key).is_some_and(|v| v.is_expired()) {
+        map.remove(&key);
+    }
+    map.entry(key).or_insert_with(|| StoredValue::new(init()))
+}
+
+/// Normalizes a Redis-style inclusive index range to bounded `usize` indices.
+/// Returns `None` if `len == 0` or the normalized range is empty.
+pub(super) fn normalize_range(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+    if len == 0 {
+        return None;
+    }
+
+    let len = len as i64;
+    let start = if start < 0 {
+        len.saturating_add(start).max(0)
+    } else {
+        start
+    };
+    let stop = if stop < 0 {
+        len.saturating_add(stop)
+    } else {
+        stop.min(len - 1)
+    };
+
+    if stop < 0 || start > stop || start >= len {
+        return None;
+    }
+
+    Some((start as usize, stop as usize))
 }
 
 impl Default for Store {

@@ -1,173 +1,18 @@
-use super::{Store, StoredValue, skiplist::SkipList};
-use crate::store::value::DataType;
 use std::collections::HashMap;
 
+use super::skiplist::SkipList;
+use super::value::DataType;
+use super::{Store, get_live_mut, get_or_insert_live, normalize_range};
+
+/// Sorted set combining an `O(1)` member-to-score map with an ordered skip list.
 #[derive(Debug, Default, Clone)]
 pub struct ZSet {
     member_score_map: HashMap<Vec<u8>, f64>,
     skiplist: SkipList,
 }
 
-impl Store {
-    pub async fn zadd(&self, key: String, entries: Vec<(f64, Vec<u8>)>) -> Result<i64, String> {
-        let mut write_guard = self.data.write().await;
-
-        if let Some(existing) = write_guard.get(&key)
-            && existing.is_expired()
-        {
-            write_guard.remove(&key);
-        }
-
-        let stored = write_guard
-            .entry(key)
-            .or_insert_with(|| StoredValue::new(DataType::ZSet(ZSet::new())));
-
-        let zset: &mut ZSet = stored.expect_zset_mut()?;
-        let mut added: i64 = 0;
-
-        for (score, member) in entries {
-            added += if zset.add(score, member) { 1 } else { 0 };
-        }
-
-        Ok(added)
-    }
-
-    pub async fn zrem(&self, key: &str, members: Vec<Vec<u8>>) -> Result<i64, String> {
-        let mut write_guard = self.data.write().await;
-
-        if let Some(stored) = write_guard.get_mut(key) {
-            if stored.is_expired() {
-                write_guard.remove(key);
-                return Ok(0);
-            }
-
-            let zset = stored.expect_zset_mut()?;
-
-            let mut removed = 0;
-            for member in &members {
-                if zset.remove(member) {
-                    removed += 1;
-                }
-            }
-
-            if zset.is_empty() {
-                write_guard.remove(key);
-            }
-
-            Ok(removed)
-        } else {
-            Ok(0)
-        }
-    }
-
-    pub async fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(None);
-            }
-
-            let zset = stored.expect_zset()?;
-            return Ok(zset.score(member));
-        }
-
-        Ok(None)
-    }
-
-    pub async fn zcard(&self, key: &str) -> Result<i64, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(0);
-            }
-
-            let zset = stored.expect_zset()?;
-            return Ok(zset.len() as i64);
-        }
-
-        Ok(0)
-    }
-
-    pub async fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(None);
-            }
-
-            let zset = stored.expect_zset()?;
-            return Ok(zset.rank(member).map(|r| r as i64));
-        }
-
-        Ok(None)
-    }
-
-    pub async fn zrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<Vec<u8>>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(vec![]);
-            }
-
-            let zset = stored.expect_zset()?;
-            let zset_len = zset.len();
-
-            // Normalize negative start and stop
-            let mut normalized_start = if start < 0 {
-                i64::saturating_add(zset_len as i64, start)
-            } else {
-                start
-            };
-            let mut normalized_stop = if stop < 0 {
-                i64::saturating_add(zset_len as i64, stop)
-            } else {
-                stop
-            };
-
-            // Clamp start and stop
-            normalized_start = if normalized_start < 0 {
-                0
-            } else {
-                normalized_start
-            };
-
-            if normalized_stop < 0
-                || normalized_start > normalized_stop
-                || normalized_start >= zset_len as i64
-            {
-                return Ok(vec![]);
-            }
-
-            normalized_stop = if normalized_stop >= zset_len as i64 {
-                zset_len as i64 - 1
-            } else {
-                normalized_stop
-            };
-
-            return Ok(zset
-                .range_by_rank(normalized_start as usize, normalized_stop as usize)
-                .into_iter()
-                .map(|v| v.to_owned())
-                .collect());
-        }
-
-        Ok(vec![])
-    }
-}
-
 impl ZSet {
+    /// Creates an empty sorted set.
     pub fn new() -> Self {
         ZSet {
             member_score_map: HashMap::new(),
@@ -175,14 +20,18 @@ impl ZSet {
         }
     }
 
+    /// Returns the number of members in the sorted set.
     pub fn len(&self) -> usize {
         self.skiplist.len()
     }
 
+    /// Returns `true` if the sorted set contains no members.
     pub fn is_empty(&self) -> bool {
         self.skiplist.is_empty()
     }
 
+    /// Inserts `member` with `score`, or updates its score if already present.
+    /// Returns `true` if `member` was newly inserted, `false` if updated or unchanged.
     pub fn add(&mut self, score: f64, member: Vec<u8>) -> bool {
         let normalized_score = if score == -0.0 { 0.0 } else { score };
 
@@ -206,6 +55,7 @@ impl ZSet {
         true
     }
 
+    /// Removes `member` from the sorted set. Returns `true` if it was present.
     pub fn remove(&mut self, member: &[u8]) -> bool {
         if let Some(score) = self.member_score_map.remove(member) {
             return self.skiplist.remove(score, member);
@@ -213,17 +63,105 @@ impl ZSet {
         false
     }
 
+    /// Returns the score of `member`, or `None` if it is not in the sorted set.
     pub fn score(&self, member: &[u8]) -> Option<f64> {
         self.member_score_map.get(member).copied()
     }
 
+    /// Returns the 0-based ascending rank of `member`, or `None` if absent.
     pub fn rank(&self, member: &[u8]) -> Option<usize> {
         let score: &f64 = self.member_score_map.get(member)?;
         self.skiplist.rank(*score, member)
     }
 
+    /// Returns members in the inclusive 0-based rank range `start..=stop`.
     pub fn range_by_rank(&self, start: usize, stop: usize) -> Vec<&[u8]> {
         self.skiplist.range_by_rank(start, stop)
+    }
+}
+
+impl Store {
+    /// Adds or updates `(score, member)` entries in a sorted set.
+    /// Returns the number of newly inserted members, or a WRONGTYPE error.
+    pub async fn zadd(&self, key: String, entries: Vec<(f64, Vec<u8>)>) -> Result<i64, String> {
+        let mut write_guard = self.data.write().await;
+        let stored = get_or_insert_live(&mut write_guard, key, || DataType::ZSet(ZSet::new()));
+        let zset = stored.expect_zset_mut()?;
+
+        let mut added: i64 = 0;
+        for (score, member) in entries {
+            added += i64::from(zset.add(score, member));
+        }
+
+        Ok(added)
+    }
+
+    /// Removes `members` from a sorted set, deleting the key if it becomes empty.
+    /// Returns the number of members removed, or a WRONGTYPE error.
+    pub async fn zrem(&self, key: &str, members: Vec<Vec<u8>>) -> Result<i64, String> {
+        let mut write_guard = self.data.write().await;
+        let Some(stored) = get_live_mut(&mut write_guard, key) else {
+            return Ok(0);
+        };
+
+        let zset = stored.expect_zset_mut()?;
+        let mut removed = 0;
+        for member in &members {
+            if zset.remove(member) {
+                removed += 1;
+            }
+        }
+
+        if zset.is_empty() {
+            write_guard.remove(key);
+        }
+
+        Ok(removed)
+    }
+
+    /// Returns the score of `member` in a sorted set, or `None` if missing.
+    pub async fn zscore(&self, key: &str, member: &[u8]) -> Result<Option<f64>, String> {
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_zset()?.score(member)))
+            .await?
+            .flatten())
+    }
+
+    /// Returns the cardinality of a sorted set, or `0` if the key does not exist.
+    pub async fn zcard(&self, key: &str) -> Result<i64, String> {
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_zset()?.len() as i64))
+            .await?
+            .unwrap_or(0))
+    }
+
+    /// Returns the 0-based ascending rank of `member`, or `None` if missing.
+    pub async fn zrank(&self, key: &str, member: &[u8]) -> Result<Option<i64>, String> {
+        Ok(self
+            .read_live(key, |stored| {
+                Ok(stored.expect_zset()?.rank(member).map(|r| r as i64))
+            })
+            .await?
+            .flatten())
+    }
+
+    /// Returns members in the inclusive index range `start..=stop` (supports negative indices).
+    pub async fn zrange(&self, key: &str, start: i64, stop: i64) -> Result<Vec<Vec<u8>>, String> {
+        let members = self
+            .read_live(key, |stored| {
+                let zset = stored.expect_zset()?;
+                Ok(match normalize_range(start, stop, zset.len()) {
+                    Some((start, stop)) => zset
+                        .range_by_rank(start, stop)
+                        .into_iter()
+                        .map(|v| v.to_owned())
+                        .collect(),
+                    None => Vec::new(),
+                })
+            })
+            .await?;
+
+        Ok(members.unwrap_or_default())
     }
 }
 
@@ -501,14 +439,15 @@ mod tests {
 
         store.data.write().await.insert(
             "expiring_zset".to_string(),
-            StoredValue::with_expiry(DataType::ZSet(zset), Duration::from_millis(1)),
+            StoredValue::with_expiry(DataType::ZSet(zset), Duration::from_millis(1)).unwrap(),
         );
         store.data.write().await.insert(
             "expiring_str".to_string(),
             StoredValue::with_expiry(
                 DataType::String(b"stale".to_vec()),
                 Duration::from_millis(1),
-            ),
+            )
+            .unwrap(),
         );
 
         tokio::time::sleep(Duration::from_millis(10)).await;

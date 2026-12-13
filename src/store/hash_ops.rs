@@ -1,24 +1,14 @@
 use std::collections::HashMap;
 
-use super::Store;
-use super::value::{DataType, StoredValue};
+use super::value::DataType;
+use super::{Store, get_live_mut, get_or_insert_live};
 
 impl Store {
     /// Set fields in a hash. Creates the hash if it doesn't exist.
     /// Returns the number of fields that were added (not updated).
     pub async fn hset(&self, key: String, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
-
-        if let Some(existing) = write_guard.get(&key)
-            && existing.is_expired()
-        {
-            write_guard.remove(&key);
-        }
-
-        let stored = write_guard
-            .entry(key)
-            .or_insert_with(|| StoredValue::new(DataType::Hash(HashMap::new())));
-
+        let stored = get_or_insert_live(&mut write_guard, key, || DataType::Hash(HashMap::new()));
         let hash = stored.expect_hash_mut()?;
 
         let mut added = 0;
@@ -34,87 +24,56 @@ impl Store {
     /// Get the value of a field in a hash.
     /// Returns None if the key or field doesn't exist.
     pub async fn hget(&self, key: &str, field: &[u8]) -> Result<Option<Vec<u8>>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(None);
-            }
-
-            let hash = stored.expect_hash()?;
-            Ok(hash.get(field).cloned())
-        } else {
-            Ok(None)
-        }
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_hash()?.get(field).cloned()))
+            .await?
+            .flatten())
     }
 
     /// Delete fields from a hash. Auto-deletes the hash when it becomes empty.
     /// Returns the number of fields that were removed.
     pub async fn hdel(&self, key: &str, fields: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
+        let Some(stored) = get_live_mut(&mut write_guard, key) else {
+            return Ok(0);
+        };
 
-        if let Some(stored) = write_guard.get_mut(key) {
-            if stored.is_expired() {
-                write_guard.remove(key);
-                return Ok(0);
+        let hash = stored.expect_hash_mut()?;
+        let mut removed = 0;
+        for field in &fields {
+            if hash.remove(field).is_some() {
+                removed += 1;
             }
-
-            let hash = stored.expect_hash_mut()?;
-
-            let mut removed = 0;
-            for field in &fields {
-                if hash.remove(field).is_some() {
-                    removed += 1;
-                }
-            }
-
-            if hash.is_empty() {
-                write_guard.remove(key);
-            }
-
-            Ok(removed)
-        } else {
-            Ok(0)
         }
+
+        if hash.is_empty() {
+            write_guard.remove(key);
+        }
+
+        Ok(removed)
     }
 
     /// Get all field-value pairs from a hash.
     /// Returns empty vec for non-existent keys.
     pub async fn hgetall(&self, key: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(Vec::new());
-            }
-
-            let hash = stored.expect_hash()?;
-            Ok(hash.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(self
+            .read_live(key, |stored| {
+                Ok(stored
+                    .expect_hash()?
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect())
+            })
+            .await?
+            .unwrap_or_default())
     }
 
     /// Get the number of fields in a hash. Returns 0 for non-existent keys.
     pub async fn hlen(&self, key: &str) -> Result<i64, String> {
-        let read_guard = self.data.read().await;
-
-        if let Some(stored) = read_guard.get(key) {
-            if stored.is_expired() {
-                drop(read_guard);
-                self.data.write().await.remove(key);
-                return Ok(0);
-            }
-
-            let hash = stored.expect_hash()?;
-            Ok(hash.len() as i64)
-        } else {
-            Ok(0)
-        }
+        Ok(self
+            .read_live(key, |stored| Ok(stored.expect_hash()?.len() as i64))
+            .await?
+            .unwrap_or(0))
     }
 }
 

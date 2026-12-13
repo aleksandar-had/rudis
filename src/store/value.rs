@@ -29,11 +29,15 @@ impl StoredValue {
         }
     }
 
-    pub fn with_expiry(data: DataType, ttl: Duration) -> Self {
-        Self {
+    pub fn with_expiry(data: DataType, ttl: Duration) -> Result<Self, String> {
+        Ok(Self {
             data,
-            expires_at: Some(Instant::now() + ttl),
-        }
+            expires_at: Some(
+                Instant::now()
+                    .checked_add(ttl)
+                    .ok_or("ERR Expiration time overflow")?,
+            ),
+        })
     }
 
     pub fn is_expired(&self) -> bool {
@@ -42,7 +46,7 @@ impl StoredValue {
             .unwrap_or(false)
     }
 
-    pub fn expect_string(&self) -> Result<&Vec<u8>, String> {
+    pub fn expect_string(&self) -> Result<&[u8], String> {
         match &self.data {
             DataType::String(bytes) => Ok(bytes),
             _ => Err(WRONGTYPE_ERR.to_string()),

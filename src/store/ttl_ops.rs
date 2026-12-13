@@ -5,9 +5,10 @@ use super::glob::glob_match;
 
 impl Store {
     /// Set expiration on an existing key.
-    /// If seconds <= 0, deletes the key.
-    /// Returns 1 if timeout was set/key was deleted, 0 if key doesn't exist.
-    pub async fn expire(&self, key: &str, seconds: i64) -> i64 {
+    /// If `seconds <= 0`, deletes the key instead.
+    /// Returns `Ok(1)` if the timeout was set or the key was deleted, `Ok(0)` if
+    /// the key does not exist, or `Err` if `seconds` overflows `Instant`.
+    pub async fn expire(&self, key: &str, seconds: i64) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
 
         if seconds <= 0 {
@@ -15,21 +16,25 @@ impl Store {
                 && !value.is_expired()
             {
                 write_guard.remove(key);
-                return 1;
+                return Ok(1);
             }
             write_guard.remove(key);
-            return 0;
+            return Ok(0);
         }
+
+        let expires_at = Instant::now()
+            .checked_add(Duration::from_secs(seconds as u64))
+            .ok_or_else(|| "ERR Expiration time overflow".to_string())?;
 
         if let Some(value) = write_guard.get_mut(key) {
             if value.is_expired() {
                 write_guard.remove(key);
-                return 0;
+                return Ok(0);
             }
-            value.expires_at = Some(Instant::now() + Duration::from_secs(seconds as u64));
-            1
+            value.expires_at = Some(expires_at);
+            Ok(1)
         } else {
-            0
+            Ok(0)
         }
     }
 
@@ -121,7 +126,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", 10).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(Some(b"value".to_vec())));
     }
 
@@ -129,7 +134,7 @@ mod tests {
     async fn test_expire_nonexistent_key() {
         let store = Store::new();
         let result = store.expire("nonexistent", 10).await;
-        assert_eq!(result, 0);
+        assert_eq!(result, Ok(0));
     }
 
     #[tokio::test]
@@ -138,7 +143,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", -1).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(None));
     }
 
@@ -148,7 +153,7 @@ mod tests {
         store.set("key".to_string(), b"value".to_vec()).await;
 
         let result = store.expire("key", 0).await;
-        assert_eq!(result, 1);
+        assert_eq!(result, Ok(1));
         assert_eq!(store.get("key").await, Ok(None));
     }
 
@@ -156,7 +161,7 @@ mod tests {
     async fn test_expire_causes_expiration() {
         let store = Store::new();
         store.set("key".to_string(), b"value".to_vec()).await;
-        store.expire("key", 1).await;
+        store.expire("key", 1).await.unwrap();
 
         assert_eq!(store.get("key").await, Ok(Some(b"value".to_vec())));
 
@@ -167,7 +172,10 @@ mod tests {
     #[tokio::test]
     async fn test_ttl_with_expiration() {
         let store = Store::new();
-        store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
+        store
+            .set_ex("key".to_string(), b"value".to_vec(), 10)
+            .await
+            .unwrap();
 
         let ttl = store.ttl("key").await;
         assert!((9..=10).contains(&ttl));
@@ -192,7 +200,10 @@ mod tests {
     #[tokio::test]
     async fn test_persist_removes_expiration() {
         let store = Store::new();
-        store.set_ex("key".to_string(), b"value".to_vec(), 10).await;
+        store
+            .set_ex("key".to_string(), b"value".to_vec(), 10)
+            .await
+            .unwrap();
 
         let result = store.persist("key").await;
         assert_eq!(result, 1);
@@ -259,7 +270,8 @@ mod tests {
         store.set("good".to_string(), b"value".to_vec()).await;
         store
             .set_ex("expired".to_string(), b"value".to_vec(), 1)
-            .await;
+            .await
+            .unwrap();
 
         tokio::time::sleep(Duration::from_secs(2)).await;
 
@@ -290,5 +302,15 @@ mod tests {
 
         let escaped_keys = store.keys(r"lit\*key").await;
         assert_eq!(escaped_keys, vec!["lit*key"]);
+    }
+
+    #[tokio::test]
+    async fn test_expire_overflow_returns_error() {
+        let store = Store::new();
+        store.set("key".to_string(), b"value".to_vec()).await;
+
+        let result = store.expire("key", i64::MAX).await;
+        assert!(result.is_err());
+        assert_eq!(store.ttl("key").await, -1);
     }
 }
