@@ -4,20 +4,21 @@ use super::Store;
 use super::value::{DataType, StoredValue};
 
 impl Store {
-    /// Get a value by key, returns None if key doesn't exist or is expired.
-    /// Returns WRONGTYPE error if key holds a non-string value.
+    /// Returns the string value of `key`, or `None` if missing or expired.
+    /// Returns a WRONGTYPE error if `key` holds a non-string value.
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, String> {
         self.read_live(key, |stored| Ok(stored.expect_string()?.to_vec()))
             .await
     }
 
-    /// Set a key to a value. Overwrites any existing value regardless of type.
+    /// Sets `key` to `value`, overwriting any existing entry and clearing its TTL.
     pub async fn set(&self, key: String, value: Vec<u8>) {
         let stored = StoredValue::new(DataType::String(value));
         self.data.write().await.insert(key, stored);
     }
 
-    /// Set a key with expiration (in seconds). Overwrites any existing value.
+    /// Sets `key` to `value` with a TTL of `seconds`, overwriting any existing entry.
+    /// Returns `Err` if `seconds` overflows `Instant`.
     pub async fn set_ex(&self, key: String, value: Vec<u8>, seconds: u64) -> Result<(), String> {
         let stored =
             StoredValue::with_expiry(DataType::String(value), Duration::from_secs(seconds))?;
@@ -25,8 +26,8 @@ impl Store {
         Ok(())
     }
 
-    /// Set a key only if it doesn't exist. Returns true if set, false if key already exists.
-    /// Works regardless of existing value type (checks existence only).
+    /// Sets `key` to `value` only if it does not exist or is expired.
+    /// Returns `true` if set, `false` if a live key already exists (any type).
     pub async fn set_nx(&self, key: String, value: Vec<u8>) -> bool {
         let mut write_guard = self.data.write().await;
 
@@ -40,8 +41,7 @@ impl Store {
         true
     }
 
-    /// Delete one or more keys. Returns the number of keys deleted.
-    /// Works on any value type.
+    /// Deletes `keys` of any type and returns the count of removed entries.
     pub async fn del(&self, keys: &[String]) -> i64 {
         let mut write_guard = self.data.write().await;
         let mut deleted = 0;
@@ -53,28 +53,29 @@ impl Store {
         deleted
     }
 
-    /// Increment value by 1. Returns the new value or error if not an integer.
+    /// Increments the integer stored at `key` by `1` and returns the new value.
     pub async fn incr(&self, key: &str) -> Result<i64, String> {
         self.incr_by(key, 1).await
     }
 
-    /// Decrement value by 1. Returns the new value or error if not an integer.
+    /// Decrements the integer stored at `key` by `1` and returns the new value.
     pub async fn decr(&self, key: &str) -> Result<i64, String> {
         self.incr_by(key, -1).await
     }
 
-    /// Increment value by a specific amount. Returns the new value or error.
-    /// Returns WRONGTYPE error if key holds a non-string value.
+    /// Increments the integer at `key` by `delta`, preserving any existing TTL.
+    /// Returns an error on WRONGTYPE, non-integer values, or 64-bit overflow.
     pub async fn incr_by(&self, key: &str, delta: i64) -> Result<i64, String> {
         self.apply_delta(key, i128::from(delta)).await
     }
 
-    /// Decrement value by a specific amount. Returns the new value or error.
-    /// Returns WRONGTYPE error if key holds a non-string value.
+    /// Decrements the integer at `key` by `delta`, preserving any existing TTL.
+    /// Returns an error on WRONGTYPE, non-integer values, or 64-bit overflow.
     pub async fn decr_by(&self, key: &str, delta: i64) -> Result<i64, String> {
         self.apply_delta(key, -i128::from(delta)).await
     }
 
+    /// Applies a signed `i128` delta so negating `i64::MIN` cannot overflow before checking bounds.
     async fn apply_delta(&self, key: &str, delta: i128) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
 
@@ -111,8 +112,8 @@ impl Store {
         Ok(new_value)
     }
 
-    /// Get multiple keys at once.
-    /// Returns WRONGTYPE error if any key holds a non-string value.
+    /// Returns values for `keys` in order, yielding `None` for missing or expired entries.
+    /// Returns a WRONGTYPE error if any live key holds a non-string value.
     pub async fn mget(&self, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
         let read_guard = self.data.read().await;
         let mut results = Vec::with_capacity(keys.len());
@@ -132,6 +133,7 @@ impl Store {
             }
         }
 
+        // Release the read lock before taking the write lock to delete expired keys.
         drop(read_guard);
 
         if !expired_keys.is_empty() {
@@ -144,7 +146,7 @@ impl Store {
         Ok(results)
     }
 
-    /// Set multiple keys at once. Overwrites any existing values.
+    /// Sets multiple key-value pairs, overwriting any existing entries and clearing TTLs.
     pub async fn mset(&self, pairs: Vec<(String, Vec<u8>)>) {
         let mut write_guard = self.data.write().await;
         for (key, value) in pairs {

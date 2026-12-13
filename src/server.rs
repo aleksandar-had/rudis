@@ -8,13 +8,14 @@ use tokio::net::{TcpListener, TcpStream};
 
 const REDIS_PORT: u16 = 6379;
 
+/// TCP server accepting Redis client connections and running active key expiration.
 pub struct Server {
     listener: TcpListener,
     store: Store,
 }
 
 impl Server {
-    /// Create a new Redis server
+    /// Binds a TCP listener on `127.0.0.1:6379` and initializes an empty store.
     pub async fn new() -> Result<Self> {
         let addr = format!("127.0.0.1:{}", REDIS_PORT);
         let listener = TcpListener::bind(&addr).await?;
@@ -25,19 +26,16 @@ impl Server {
         })
     }
 
-    /// Run the server, accepting connections and handling them
+    /// Starts active key expiration and handles each accepted client connection in its own task.
     pub async fn run(&self) -> Result<()> {
-        // Start active expiration background task
+        // Keep the JoinHandle alive so the background expiration task stays running.
         let _expiration_handle = Store::start_active_expiration(self.store.clone());
 
         loop {
             let (socket, addr) = self.listener.accept().await?;
             println!("Accepted connection from {}", addr);
 
-            // Clone the store handle for this connection
             let store = self.store.clone();
-
-            // Spawn a new task to handle this connection
             tokio::spawn(async move {
                 if let Err(e) = handle_connection(socket, store).await {
                     eprintln!("Error handling connection: {}", e);
@@ -47,39 +45,29 @@ impl Server {
     }
 }
 
-// Handle a single client connection
+/// Reads pipelined RESP frames from `socket`, executes commands, and writes responses.
 async fn handle_connection(mut socket: TcpStream, store: Store) -> Result<()> {
     let mut buffer = BytesMut::with_capacity(4096);
 
     loop {
-        // Read data from the socket
         let n = socket.read_buf(&mut buffer).await?;
-
         if n == 0 {
-            // Connection closed
             return Ok(());
         }
 
-        // Try to parse RESP values from the buffer
+        // Parse as many complete frames as are buffered before reading again.
         while !buffer.is_empty() {
             match RespValue::parse(&buffer)? {
                 Some((value, consumed)) => {
-                    // We got a complete RESP value
                     let response = match Command::from_resp(value) {
                         Ok(cmd) => cmd.execute(&store).await,
                         Err(e) => RespValue::Error(e.to_string()),
                     };
 
-                    // Send the response
                     socket.write_all(&response.serialize()).await?;
-
-                    // Remove the consumed bytes from the buffer
                     buffer.advance(consumed);
                 }
-                None => {
-                    // Need more data, break and read more
-                    break;
-                }
+                None => break,
             }
         }
     }

@@ -4,8 +4,8 @@ use super::value::DataType;
 use super::{Store, get_live_mut, get_or_insert_live};
 
 impl Store {
-    /// Set fields in a hash. Creates the hash if it doesn't exist.
-    /// Returns the number of fields that were added (not updated).
+    /// Sets field-value `pairs` in the hash at `key`, creating it if missing or expired.
+    /// Returns the number of newly added fields, or a WRONGTYPE error.
     pub async fn hset(&self, key: String, pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
         let stored = get_or_insert_live(&mut write_guard, key, || DataType::Hash(HashMap::new()));
@@ -21,8 +21,7 @@ impl Store {
         Ok(added)
     }
 
-    /// Get the value of a field in a hash.
-    /// Returns None if the key or field doesn't exist.
+    /// Returns the value of `field` in the hash at `key`, or `None` if missing.
     pub async fn hget(&self, key: &str, field: &[u8]) -> Result<Option<Vec<u8>>, String> {
         Ok(self
             .read_live(key, |stored| Ok(stored.expect_hash()?.get(field).cloned()))
@@ -30,8 +29,8 @@ impl Store {
             .flatten())
     }
 
-    /// Delete fields from a hash. Auto-deletes the hash when it becomes empty.
-    /// Returns the number of fields that were removed.
+    /// Removes `fields` from the hash at `key`, deleting `key` if the hash becomes empty.
+    /// Returns the number of removed fields, or a WRONGTYPE error.
     pub async fn hdel(&self, key: &str, fields: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
         let Some(stored) = get_live_mut(&mut write_guard, key) else {
@@ -53,8 +52,7 @@ impl Store {
         Ok(removed)
     }
 
-    /// Get all field-value pairs from a hash.
-    /// Returns empty vec for non-existent keys.
+    /// Returns all field-value pairs in the hash at `key`, or an empty `Vec` if missing.
     pub async fn hgetall(&self, key: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
         Ok(self
             .read_live(key, |stored| {
@@ -68,7 +66,7 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Get the number of fields in a hash. Returns 0 for non-existent keys.
+    /// Returns the number of fields in the hash at `key`, or `0` if missing.
     pub async fn hlen(&self, key: &str) -> Result<i64, String> {
         Ok(self
             .read_live(key, |stored| Ok(stored.expect_hash()?.len() as i64))

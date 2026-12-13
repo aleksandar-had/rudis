@@ -8,7 +8,7 @@ use crate::{command::Command, resp::RespValue};
 
 /// Parses `ZADD key score member [score member ...]`.
 pub fn parse_zadd(args: &[RespValue]) -> Result<Command> {
-    // args = [key, score, member, ...] — total must be odd (key + even score-member pairs)
+    // Expected layout: [key, score, member, ...], so total length must be odd and >= 3.
     if args.len() < 3 || args.len().is_multiple_of(2) {
         return Err(anyhow!("ERR wrong number of arguments for 'zadd' command"));
     }

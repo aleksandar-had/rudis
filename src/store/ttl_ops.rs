@@ -4,10 +4,8 @@ use super::Store;
 use super::glob::glob_match;
 
 impl Store {
-    /// Set expiration on an existing key.
-    /// If `seconds <= 0`, deletes the key instead.
-    /// Returns `Ok(1)` if the timeout was set or the key was deleted, `Ok(0)` if
-    /// the key does not exist, or `Err` if `seconds` overflows `Instant`.
+    /// Sets expiration on an existing key, or deletes it when `seconds <= 0`.
+    /// Returns `Ok(1)` if updated or deleted, `Ok(0)` if missing, or `Err` on `Instant` overflow.
     pub async fn expire(&self, key: &str, seconds: i64) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
 
@@ -38,8 +36,7 @@ impl Store {
         }
     }
 
-    /// Get TTL of a key in seconds.
-    /// Returns -2 if key doesn't exist, -1 if key has no expiry, or remaining seconds.
+    /// Returns remaining TTL in seconds, `-1` if persistent, or `-2` if missing or expired.
     pub async fn ttl(&self, key: &str) -> i64 {
         let read_guard = self.data.read().await;
 
@@ -65,8 +62,7 @@ impl Store {
         }
     }
 
-    /// Remove expiration from a key.
-    /// Returns 1 if expiration was removed, 0 if key doesn't exist or had no expiry.
+    /// Removes expiration from `key`, returning `1` if cleared or `0` otherwise.
     pub async fn persist(&self, key: &str) -> i64 {
         let mut write_guard = self.data.write().await;
 
@@ -86,8 +82,7 @@ impl Store {
         }
     }
 
-    /// Get all non-expired keys matching a glob pattern (`*`, `?`, `[...]`, `[^...]`, `[a-z]`, `\`).
-    /// Lazily removes any expired keys encountered during the scan.
+    /// Returns all non-expired keys matching glob `pattern`, lazily removing expired keys.
     pub async fn keys(&self, pattern: &str) -> Vec<String> {
         let read_guard = self.data.read().await;
         let mut matching_keys = Vec::new();

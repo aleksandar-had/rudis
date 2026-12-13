@@ -11,7 +11,7 @@ use crate::store::Store;
 use anyhow::{Result, anyhow};
 use parse::extract_bulk_string;
 
-/// Represents a Redis command
+/// Parsed Redis command ready for execution against a `Store`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Ping(Option<String>),
@@ -59,7 +59,7 @@ pub enum Command {
 }
 
 impl Command {
-    /// Parse a RESP array into a command
+    /// Parses a RESP array frame into a typed `Command`.
     pub fn from_resp(value: RespValue) -> Result<Self> {
         match value {
             RespValue::Array(Some(elements)) if !elements.is_empty() => {
@@ -112,7 +112,7 @@ impl Command {
         }
     }
 
-    /// Execute the command and return a RESP response
+    /// Executes the command against `store` and returns the RESP response value.
     pub async fn execute(&self, store: &Store) -> RespValue {
         match self {
             Command::Ping(None) => RespValue::SimpleString("PONG".to_string()),
@@ -231,6 +231,7 @@ impl Command {
     }
 }
 
+/// Converts an integer store result into a RESP integer or error frame.
 fn resp_int(res: Result<i64, String>) -> RespValue {
     match res {
         Ok(n) => RespValue::Integer(n),
@@ -238,6 +239,7 @@ fn resp_int(res: Result<i64, String>) -> RespValue {
     }
 }
 
+/// Converts an optional byte payload result into a RESP bulk string or error frame.
 fn resp_bulk_opt(res: Result<Option<Vec<u8>>, String>) -> RespValue {
     match res {
         Ok(val) => RespValue::BulkString(val),
@@ -245,6 +247,7 @@ fn resp_bulk_opt(res: Result<Option<Vec<u8>>, String>) -> RespValue {
     }
 }
 
+/// Converts a list of byte payloads into a RESP bulk-string array or error frame.
 fn resp_bulk_array(res: Result<Vec<Vec<u8>>, String>) -> RespValue {
     match res {
         Ok(items) => RespValue::Array(Some(

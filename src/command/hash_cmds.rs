@@ -9,7 +9,7 @@ use crate::resp::RespValue;
 
 /// Parses `HSET key field value [field value ...]`.
 pub fn parse_hset(args: &[RespValue]) -> Result<Command> {
-    // args = [key, field1, value1, ...] — total must be odd (key + even field-value pairs)
+    // Expected layout: [key, field1, value1, ...], so total length must be odd and >= 3.
     if args.len() < 3 || args.len().is_multiple_of(2) {
         return Err(anyhow!("ERR wrong number of arguments for 'hset' command"));
     }

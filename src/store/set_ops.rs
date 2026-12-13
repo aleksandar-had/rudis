@@ -4,8 +4,8 @@ use super::value::DataType;
 use super::{Store, get_live_mut, get_or_insert_live};
 
 impl Store {
-    /// Add members to a set. Creates the set if it doesn't exist.
-    /// Returns the number of members that were added (not already present).
+    /// Adds `members` to the set at `key`, creating it if missing or expired.
+    /// Returns the number of newly inserted members, or a WRONGTYPE error.
     pub async fn sadd(&self, key: String, members: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
         let stored = get_or_insert_live(&mut write_guard, key, || DataType::Set(HashSet::new()));
@@ -21,8 +21,8 @@ impl Store {
         Ok(added)
     }
 
-    /// Remove members from a set. Auto-deletes the set when it becomes empty.
-    /// Returns the number of members that were removed.
+    /// Removes `members` from the set at `key`, deleting `key` if the set becomes empty.
+    /// Returns the number of removed members, or a WRONGTYPE error.
     pub async fn srem(&self, key: &str, members: Vec<Vec<u8>>) -> Result<i64, String> {
         let mut write_guard = self.data.write().await;
         let Some(stored) = get_live_mut(&mut write_guard, key) else {
@@ -44,7 +44,7 @@ impl Store {
         Ok(removed)
     }
 
-    /// Get all members of a set. Returns empty vec for non-existent keys.
+    /// Returns all members of the set at `key`, or an empty `Vec` if missing.
     pub async fn smembers(&self, key: &str) -> Result<Vec<Vec<u8>>, String> {
         Ok(self
             .read_live(key, |stored| {
@@ -54,7 +54,7 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Check if a member exists in a set. Returns 1 if present, 0 otherwise.
+    /// Returns `1` if `member` is in the set at `key`, or `0` if absent or missing.
     pub async fn sismember(&self, key: &str, member: &[u8]) -> Result<i64, String> {
         Ok(self
             .read_live(key, |stored| {
@@ -64,7 +64,7 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// Get the number of members in a set. Returns 0 for non-existent keys.
+    /// Returns the cardinality of the set at `key`, or `0` if missing.
     pub async fn scard(&self, key: &str) -> Result<i64, String> {
         Ok(self
             .read_live(key, |stored| Ok(stored.expect_set()?.len() as i64))

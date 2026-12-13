@@ -140,58 +140,53 @@ fn parse_integer(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
 }
 
 fn parse_bulk_string(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
-    // First, parse the length
+    // `pos` is relative to `&buffer[1..]`, so payload starts at `pos + 3` (`$` + len + `\r\n`).
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
         let len_str = std::str::from_utf8(line)?;
         let len = len_str.parse::<i64>()?;
 
         if len == -1 {
-            // Null bulk string
             return Ok(Some((RespValue::BulkString(None), pos + 3)));
         }
 
         if len < -1 {
-            // Invalid bulk string
             return Err(anyhow!("ERR negative bulk string len"));
         }
 
         let len = usize::try_from(len)?;
-        // type + length + \r\n + data + \r\n
+        // Total frame length: header (`pos + 3`) + payload (`len`) + trailing `\r\n` (`2`).
         let total_needed = len
             .checked_add(pos + 3 + 2)
             .ok_or_else(|| anyhow!("ERR bulk string length overflow"))?;
 
         if buffer.len() < total_needed {
-            return Ok(None); // Need more data
+            return Ok(None);
         }
 
         let data_start = pos + 3;
         if &buffer[data_start + len..total_needed] != b"\r\n" {
-            return Err(anyhow!("ERR invalid trailing byte - not \\r\\n")); // Final bytes aren't \r\n
+            return Err(anyhow!("ERR invalid trailing byte - not \\r\\n"));
         }
 
         let data = buffer[data_start..data_start + len].to_vec();
         Ok(Some((RespValue::BulkString(Some(data)), total_needed)))
     } else {
-        Ok(None) // Need more data
+        Ok(None)
     }
 }
 
 fn parse_array(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
-    // First, parse the array length
     if let Some(pos) = find_crlf(&buffer[1..]) {
         let line = &buffer[1..pos + 1];
         let len_str = std::str::from_utf8(line)?;
         let len = len_str.parse::<i64>()?;
 
         if len == -1 {
-            // Null array
             return Ok(Some((RespValue::Array(None), pos + 3)));
         }
 
         if len < -1 {
-            // Invalid negative array
             return Err(anyhow!("ERR negative array len"));
         }
 
@@ -203,13 +198,13 @@ fn parse_array(buffer: &[u8]) -> Result<Option<(RespValue, usize)>> {
                     elements.push(value);
                     consumed += bytes;
                 }
-                None => return Ok(None), // Need more data
+                None => return Ok(None),
             }
         }
 
         Ok(Some((RespValue::Array(Some(elements)), consumed)))
     } else {
-        Ok(None) // Need more data
+        Ok(None)
     }
 }
 
@@ -438,8 +433,7 @@ mod tests {
 
     #[test]
     fn parse_inline_unknown_command() {
-        // Unknown commands should still parse successfully at the RESP level
-        // Command validation happens in command.rs
+        // Unknown command names are valid at the RESP framing layer.
         let buffer = BytesMut::from("NOTACOMMAND arg1 arg2\r\n");
         let result = RespValue::parse(&buffer).unwrap().unwrap();
         assert_eq!(

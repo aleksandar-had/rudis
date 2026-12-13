@@ -18,21 +18,21 @@ use tokio::sync::RwLock;
 
 use value::DataType;
 
-/// Thread-safe key-value store
+/// Thread-safe key-value store backed by an async read-write lock.
 #[derive(Debug, Clone)]
 pub struct Store {
     pub(crate) data: Arc<RwLock<HashMap<String, StoredValue>>>,
 }
 
 impl Store {
+    /// Creates an empty store.
     pub fn new() -> Self {
         Self {
             data: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Start background task for active expiration.
-    /// This should be called once when the server starts.
+    /// Spawns the background task that runs active expiration every 100ms.
     pub fn start_active_expiration(store: Store) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(100));
@@ -43,8 +43,8 @@ impl Store {
         })
     }
 
-    /// Sample keys and delete expired ones.
-    /// Redis samples 20 keys per cycle and continues if >25% are expired.
+    /// Samples up to 20 keys per cycle and deletes expired entries, repeating
+    /// while at least 25% of the sampled keys were expired.
     async fn expire_random_keys(&self) {
         const SAMPLE_SIZE: usize = 20;
         const EXPIRY_THRESHOLD: f64 = 0.25;
@@ -103,6 +103,7 @@ impl Store {
         };
 
         if stored.is_expired() {
+            // Drop the read lock before taking the write lock to avoid deadlocking the task.
             drop(read_guard);
             self.data.write().await.remove(key);
             return Ok(None);
@@ -150,6 +151,7 @@ pub(super) fn normalize_range(start: i64, stop: i64, len: usize) -> Option<(usiz
     } else {
         start
     };
+    // Unlike `start`, a negative `stop` past index 0 stays negative so `0 -5` is empty.
     let stop = if stop < 0 {
         len.saturating_add(stop)
     } else {
