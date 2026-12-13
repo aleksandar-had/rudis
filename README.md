@@ -2,13 +2,13 @@
 
 A from-scratch implementation of Redis in Rust, built for learning and tinkering.
 
-## Current Status: Phase 4 - Data Structures
+## Current Status: Phase 4.5 - Sorted Sets
 
 ### Implemented Features
 - TCP server listening on port 6379
 - RESP protocol parser (all 5 data types + inline commands)
 - Thread-safe data store with key expiration
-- Multi-type store: Strings, Lists, Sets, Hashes
+- Multi-type store: Strings, Lists, Sets, Hashes, Sorted Sets
 - WRONGTYPE errors for cross-type operations
 - Passive expiration (lazy deletion on access)
 - Active expiration (background task sampling expired keys)
@@ -53,6 +53,13 @@ A from-scratch implementation of Redis in Rust, built for learning and tinkering
 | `HDEL key field [field ...]` | Delete hash fields |
 | `HGETALL key` | Get all hash field-value pairs |
 | `HLEN key` | Get number of hash fields |
+| **Sorted Sets** | |
+| `ZADD key score member [score member ...]` | Add members with scores (or update existing scores) |
+| `ZREM key member [member ...]` | Remove members from sorted set |
+| `ZRANGE key start stop` | Get members by rank range (negative indices supported) |
+| `ZRANK key member` | Get 0-based ascending rank of member |
+| `ZSCORE key member` | Get score of member |
+| `ZCARD key` | Get sorted set cardinality |
 
 ## Quick Start
 
@@ -127,6 +134,17 @@ redis-cli HSET user:1 name "alice" age "30"
 redis-cli HGET user:1 name
 # "alice"
 redis-cli HGETALL user:1
+
+# Sorted Sets
+redis-cli ZADD leaderboard 100 "alice" 250.5 "bob" 100 "carol"
+redis-cli ZRANGE leaderboard 0 -1
+# 1) "alice"  2) "carol"  3) "bob"
+redis-cli ZRANK leaderboard "carol"
+# 1
+redis-cli ZSCORE leaderboard "bob"
+# "250.5"
+redis-cli ZREM leaderboard "alice"
+# 1
 ```
 
 ### Run Tests
@@ -169,12 +187,13 @@ src/
 ├── command/         # Command parsing and execution
 │   ├── mod.rs       # Command enum, dispatch
 │   ├── parse.rs     # Shared parsing helpers
-│   ├── string_cmds.rs, ttl_cmds.rs, list_cmds.rs, set_cmds.rs, hash_cmds.rs
+│   ├── string_cmds.rs, ttl_cmds.rs, list_cmds.rs, set_cmds.rs, hash_cmds.rs, zset_cmds.rs
 └── store/           # Thread-safe data store
     ├── mod.rs       # Store struct, active expiration
     ├── value.rs     # DataType enum, StoredValue
     ├── glob.rs      # Glob pattern matching (*, ?, [...], [^...], [a-z], \)
-    ├── string_ops.rs, ttl_ops.rs, list_ops.rs, set_ops.rs, hash_ops.rs
+    ├── skiplist.rs  # Arena-backed skip list with link spans
+    ├── string_ops.rs, ttl_ops.rs, list_ops.rs, set_ops.rs, hash_ops.rs, zset_ops.rs
 ```
 
 ### RESP Protocol Support
@@ -186,11 +205,11 @@ src/
 
 ### Data Store
 - Thread-safe using `Arc<RwLock<HashMap>>`
-- Multi-type: `DataType` enum supports String, List (VecDeque), Set (HashSet), Hash (HashMap)
+- Multi-type: `DataType` enum supports String, List (`VecDeque`), Set (`HashSet`), Hash (`HashMap`), Sorted Set (`HashMap` + arena-backed `SkipList`; see [docs/skiplist.md](docs/skiplist.md))
 - WRONGTYPE errors when commands target the wrong data type
 - Passive expiration (lazy deletion on key access)
 - Active expiration (background task samples 20 keys every 100ms)
-- Auto-deletion of empty collections (lists, sets, hashes)
+- Auto-deletion of empty collections (lists, sets, hashes, sorted sets)
 - Supports binary data as values
 
 ## Roadmap
@@ -200,6 +219,6 @@ src/
 - [x] Phase 3: TTL Commands (EXPIRE, TTL, PERSIST, KEYS) & Active Expiration
 - [x] Phase 3.5: Full Glob Support for KEYS (`[abc]`, `[^abc]`, `[a-z]`, `\`, backtracking guard)
 - [x] Phase 4: Data Structures (Lists, Sets, Hashes)
-- [ ] Phase 4.5: Sorted Sets (ZADD, ZRANGE, ZRANK, ZSCORE, ZCARD)
+- [x] Phase 4.5: Sorted Sets (ZADD, ZREM, ZRANGE, ZRANK, ZSCORE, ZCARD)
 - [ ] Phase 5: Persistence (RDB, AOF)
 - [ ] Phase 6: Replication & Clustering

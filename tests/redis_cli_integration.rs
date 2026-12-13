@@ -816,5 +816,148 @@ fn test_redis_cli_wrongtype_error() {
         output
     );
 
+    // Try sorted set operation on string key
+    let result = run_redis_cli(&["ZADD", "wtkey", "1.0", "x"]);
+    let output = result.unwrap();
+    assert!(
+        output.contains("WRONGTYPE"),
+        "Expected WRONGTYPE error, got: {}",
+        output
+    );
+
     let _ = run_redis_cli(&["DEL", "wtkey"]);
+}
+
+// Phase 4.5 integration tests - Sorted Sets
+
+#[test]
+fn test_redis_cli_sorted_set_operations() {
+    if skip_if_unavailable() {
+        return;
+    }
+
+    let _ = run_redis_cli(&["DEL", "intzset"]);
+
+    // ZADD with score tie ("alice" and "carol" both at 10)
+    let result = run_redis_cli(&[
+        "ZADD", "intzset", "20.5", "bob", "10", "carol", "10", "alice",
+    ]);
+    assert!(result.is_ok(), "ZADD failed: {:?}", result);
+    assert_eq!(result.unwrap(), "3");
+
+    // ZADD score update on existing member returns 0 newly added
+    let result = run_redis_cli(&["ZADD", "intzset", "30", "bob"]);
+    assert_eq!(result.unwrap(), "0");
+
+    // ZCARD
+    let result = run_redis_cli(&["ZCARD", "intzset"]);
+    assert_eq!(result.unwrap(), "3");
+
+    // ZSCORE (present and missing)
+    assert_eq!(
+        run_redis_cli(&["ZSCORE", "intzset", "alice"]).unwrap(),
+        "10"
+    );
+    assert_eq!(run_redis_cli(&["ZSCORE", "intzset", "bob"]).unwrap(), "30");
+    let missing_score = run_redis_cli(&["ZSCORE", "intzset", "ghost"]).unwrap();
+    assert!(missing_score.is_empty() || missing_score == "(nil)");
+
+    // ZRANK (0-based ascending with lexicographical tie-breaking)
+    assert_eq!(run_redis_cli(&["ZRANK", "intzset", "alice"]).unwrap(), "0");
+    assert_eq!(run_redis_cli(&["ZRANK", "intzset", "carol"]).unwrap(), "1");
+    assert_eq!(run_redis_cli(&["ZRANK", "intzset", "bob"]).unwrap(), "2");
+    let missing_rank = run_redis_cli(&["ZRANK", "intzset", "ghost"]).unwrap();
+    assert!(missing_rank.is_empty() || missing_rank == "(nil)");
+
+    // ZRANGE full and negative slice
+    let full_out = run_redis_cli(&["ZRANGE", "intzset", "0", "-1"]).unwrap();
+    let full_lines: Vec<&str> = full_out.lines().collect();
+    assert_eq!(full_lines.len(), 3);
+    assert!(full_lines[0].contains("alice"));
+    assert!(full_lines[1].contains("carol"));
+    assert!(full_lines[2].contains("bob"));
+
+    let tail_out = run_redis_cli(&["ZRANGE", "intzset", "-2", "-1"]).unwrap();
+    let tail_lines: Vec<&str> = tail_out.lines().collect();
+    assert_eq!(tail_lines.len(), 2);
+    assert!(tail_lines[0].contains("carol"));
+    assert!(tail_lines[1].contains("bob"));
+
+    // Negative stop resolving before index 0 returns empty
+    let empty_range = run_redis_cli(&["ZRANGE", "intzset", "0", "-10"]).unwrap();
+    assert!(empty_range.is_empty() || empty_range == "(empty array)");
+
+    // String GET against Sorted Set key returns WRONGTYPE
+    let wrongtype_out = run_redis_cli(&["GET", "intzset"]).unwrap();
+    assert!(
+        wrongtype_out.contains("WRONGTYPE"),
+        "Expected WRONGTYPE, got: {}",
+        wrongtype_out
+    );
+
+    // ZREM partial, then empty -> auto-deletes key
+    assert_eq!(
+        run_redis_cli(&["ZREM", "intzset", "carol", "ghost"]).unwrap(),
+        "1"
+    );
+    assert_eq!(run_redis_cli(&["ZCARD", "intzset"]).unwrap(), "2");
+
+    assert_eq!(
+        run_redis_cli(&["ZREM", "intzset", "alice", "bob"]).unwrap(),
+        "2"
+    );
+    assert_eq!(run_redis_cli(&["ZCARD", "intzset"]).unwrap(), "0");
+    assert!(
+        !run_redis_cli(&["KEYS", "intzset"])
+            .unwrap()
+            .contains("intzset")
+    );
+}
+
+#[test]
+fn test_tcp_sorted_set_wire_protocol() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let Ok(mut stream) = TcpStream::connect("127.0.0.1:6379") else {
+        eprintln!("Server not running on 127.0.0.1:6379, skipping TCP wire test");
+        return;
+    };
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let mut send_inline = |cmd: &str| -> String {
+        stream.write_all(cmd.as_bytes()).unwrap();
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf).unwrap();
+        String::from_utf8(buf[..n].to_vec()).unwrap()
+    };
+
+    let _ = send_inline("DEL tcp_zset tcp_str\r\n");
+
+    assert_eq!(
+        send_inline("ZADD tcp_zset 20.5 bob 10 carol 10 alice\r\n"),
+        ":3\r\n"
+    );
+    assert_eq!(send_inline("ZADD tcp_zset 30 bob\r\n"), ":0\r\n");
+    assert_eq!(send_inline("ZCARD tcp_zset\r\n"), ":3\r\n");
+    assert_eq!(send_inline("ZSCORE tcp_zset alice\r\n"), "$2\r\n10\r\n");
+    assert_eq!(send_inline("ZSCORE tcp_zset ghost\r\n"), "$-1\r\n");
+    assert_eq!(send_inline("ZRANK tcp_zset carol\r\n"), ":1\r\n");
+    assert_eq!(send_inline("ZRANK tcp_zset ghost\r\n"), "$-1\r\n");
+    assert_eq!(
+        send_inline("ZRANGE tcp_zset 0 -1\r\n"),
+        "*3\r\n$5\r\nalice\r\n$5\r\ncarol\r\n$3\r\nbob\r\n"
+    );
+    assert_eq!(send_inline("ZRANGE tcp_zset 0 -10\r\n"), "*0\r\n");
+
+    assert_eq!(send_inline("SET tcp_str plain\r\n"), "+OK\r\n");
+    assert!(send_inline("ZCARD tcp_str\r\n").starts_with("-WRONGTYPE"));
+
+    assert_eq!(send_inline("ZREM tcp_zset alice bob carol\r\n"), ":3\r\n");
+    assert_eq!(send_inline("ZCARD tcp_zset\r\n"), ":0\r\n");
+
+    let _ = send_inline("DEL tcp_str\r\n");
 }
