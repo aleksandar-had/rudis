@@ -149,3 +149,10 @@ This script:
 - **Sets**: SADD (new & duplicate members), SREM, SMEMBERS, SISMEMBER, SCARD, auto-delete empty sets
 - **Hashes**: HSET (new & update fields), HGET, HDEL, HGETALL, HLEN, auto-delete empty hashes
 - redis-cli integration for all new commands
+
+### Phase 4.5 Coverage
+- Arena-backed `SkipList` (`Vec<Node>` + `free_list` slot reuse, per-level `span` invariants across 200+ inserts/removes, deterministic PRNG seeding)
+- Dual-index `ZSet` (`HashMap<Vec<u8>, f64>` + `SkipList`) with `-0.0` normalization and lexicographical member tie-breaking
+- **Sorted Sets**: ZADD (new inserts, score updates, in-batch duplicates, `inf`/`-inf`, `NaN` rejection), ZREM (partial removal & auto-delete empty sorted sets), ZRANGE (positive, negative, and out-of-bounds indices), ZRANK, ZSCORE, ZCARD
+- WRONGTYPE and passive expiration checks across all sorted set commands
+- redis-cli integration tests for sorted sets
